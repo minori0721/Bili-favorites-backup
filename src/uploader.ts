@@ -1,3 +1,4 @@
+import { knownCode } from './failure-diagnosis.js';
 import type { TransferSessionRepository } from './repositories/transfer-sessions.js';
 import { sanitizeSegment, joinRemotePath } from "./utils.js";
 import { UploadLayout } from "./config.js";
@@ -710,6 +711,8 @@ async function transferLocalFile(
     const status = uploadStatus(error);
     if ([400, 405, 413, 422].includes(status)) await captureUploadResponseBody(error);
     if (isSingleFileSizeLimitError(error)) throw error;
+    // Removing extended headers cannot resolve an explicit provider rejection.
+    if ([400,422].includes(status) && knownCode(extractRemoteErrorCode(error))) throw error;
     if ([400, 422].includes(status) && includeExtendedTimestamps && await confirmRemoteMissing(resolver, remoteFile)) {
       try {
         ({ putAccepted, openedStat } = await putOnce(false));
@@ -819,6 +822,8 @@ export interface UploadClient extends RemoteDirectoryClient {
 }
 
 export interface UploadOptions {
+  candidateProgress?: import('./candidate-progress.js').CandidateProgress;
+  onCandidateFile?: (file: import('./candidate-progress.js').CandidateFile) => void;
   assertCurrent?: () => void;
   uploadContentProof?: UploadContentProof;
   onFileContentRead?: (file: UploadFileContentRead) => void;
@@ -882,6 +887,7 @@ async function uploadWithAListDirect(
     : (await fs.promises.readdir(localDir, { withFileTypes: true }))
         .filter((entry) => entry.isFile())
         .map((entry) => ({ relativePath: entry.name, name: entry.name }));
+  const receipts = new Map(options.candidateProgress?.files.map(file=>[file.relativePath,file]));
   const preparedEntries: PreparedUploadEntry[] = [];
   for (const entry of uploadEntries) {
     const localFile = path.resolve(localDir, entry.relativePath);
@@ -889,6 +895,8 @@ async function uploadWithAListDirect(
       const localError = withUploadErrorMetadata(new Error(`Local upload path escapes the download directory: ${entry.relativePath}`), { status: 422 });
       throw new UploadOperationError(classifyUploadError(localError, remotePath));
     }
+    const receipt = receipts.get(entry.relativePath);
+    if (receipt) entry.name = receipt.name;
     const remoteFile = remotePath.replace(/\/$/, "") + "/" + entry.name;
     let stat: fs.Stats;
     try {
@@ -900,6 +908,7 @@ async function uploadWithAListDirect(
       });
       throw new UploadOperationError(classifyUploadError(localError, remoteFile));
     }
+    if (receipt && receipt.size !== stat.size) throw new Error('候选文件大小已变化');
     preparedEntries.push({ ...entry, localFile, remoteFile, stat });
   }
 
@@ -910,11 +919,15 @@ async function uploadWithAListDirect(
       preparedEntries.map((entry) => ({
         remoteFile: entry.remoteFile,
         expectedSize: entry.stat.size,
-        currentSessionPutAccepted: false,
+        currentSessionPutAccepted: receipts.has(entry.relativePath),
       })),
       options,
       resolver,
     );
+    options.assertCurrent?.();
+    if (options.candidateProgress && new Set(preparedEntries.map(e=>e.remoteFile)).size !== preparedEntries.length) {
+      throw new Error('候选文件名重复');
+    }
     if (groupDecision.kind === "retain_existing") {
       logger.push({
         timestamp: new Date().toISOString(),
@@ -958,6 +971,13 @@ async function uploadWithAListDirect(
         simpleVisible: true,
       });
 
+      const checkpoint = (name: string, state: 'accepted'|'verified') =>
+        options.onCandidateFile?.({relativePath:entry.relativePath, name, size:stat.size, state});
+      const guardPut = async () => {
+        if (receipts.has(entry.relativePath)) throw Object.assign(new Error('已收到上传回执，等待候选文件可见'), {status:503});
+        await beforePut();
+        options.assertCurrent?.();
+      };
       let uploadedName = entry.name;
       let uploadedRemoteFile = originalRemoteFile;
       let transferResult: Awaited<ReturnType<typeof putAndVerifyLocalFile>>;
@@ -970,10 +990,12 @@ async function uploadWithAListDirect(
           originalRemoteFile,
           stat,
           options.verificationDelaysMs,
-          beforePut,
-           uploadIntent !== "normal_backup" || acceptedExistingPaths.has(originalRemoteFile.replace(/\\/g, "/")),
-           resolver,
-           profile,
+          guardPut,
+          options.candidateProgress ? receipts.has(entry.relativePath)
+            : uploadIntent !== "normal_backup" || acceptedExistingPaths.has(originalRemoteFile.replace(/\\/g, "/")),
+          resolver,
+          profile,
+          {putAccepted:()=>checkpoint(entry.name,'accepted')},
         );
       } catch (error) {
         const uploadError = await toUploadOperationError(error, originalRemoteFile);
@@ -1013,10 +1035,11 @@ async function uploadWithAListDirect(
             uploadedRemoteFile,
             stat,
             options.verificationDelaysMs,
-            beforePut,
-           false,
-           resolver,
-           profile,
+            guardPut,
+            false,
+            resolver,
+            profile,
+            {putAccepted:()=>checkpoint(uploadedName,'accepted')},
           );
         } catch (compatibilityError) {
           const finalError = await toUploadOperationError(compatibilityError, uploadedRemoteFile);
@@ -1035,6 +1058,10 @@ async function uploadWithAListDirect(
         }
       }
 
+      options.assertCurrent?.();
+      if (transferResult.verificationStatus === 'verified' && (transferResult.putAccepted || receipts.get(entry.relativePath)?.state === 'accepted')) {
+        checkpoint(uploadedName,'verified');
+      }
       reservedRemoteNames.add(uploadedName);
       const awaitingVerification = transferResult.verificationStatus === "awaiting_verification";
       logger.push({
@@ -1169,6 +1196,12 @@ async function preflightUploadGroup(
   const targets = [];
   for (const entry of entries) {
     const observed = await inspectTarget(entry.remoteFile, 'risk_only');
+    if (options.candidateProgress && observed.status === 'missing' && entry.currentSessionPutAccepted) {
+      throw Object.assign(new Error('已收到上传回执，等待候选文件可见'), {status:503});
+    }
+    if (options.candidateProgress && observed.status === 'exists' && !entry.currentSessionPutAccepted) {
+      throw new UploadPreflightConflictError('UPLOAD_UNKNOWN_SAME_SIZE_TARGET','候选目录有未确认的文件，请复核后继续');
+    }
     const currentSessionContentVerified = intent === 'normal_backup' && !options.existingArchiveProof
       && !entry.currentSessionPutAccepted && observed.status === 'exists' && !observed.directory
       && observed.size === entry.expectedSize && entry.confirmContent

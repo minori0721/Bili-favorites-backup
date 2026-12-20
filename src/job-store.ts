@@ -156,7 +156,7 @@ export class PersistentJobStore implements JobRepository {
         max_attempts=MAX(jobs.max_attempts, excluded.max_attempts),
         updated_at=excluded.updated_at
       -- Duplicate discovery must not shorten a quota wait or discard its session.
-      WHERE NOT (jobs.status='retry_wait' AND jobs.kind IN ('upload','history_upload')
+      WHERE NOT (jobs.status='retry_wait' AND jobs.kind IN ('upload','history_upload','quality_upload')
         AND COALESCE(json_extract(jobs.payload_json,'$.dailyQuotaRetryAt'),-1)=jobs.not_before)
     `).run({
       id,
@@ -898,7 +898,7 @@ export class PersistentJobStore implements JobRepository {
   }
   listQuotaUploads() {
     return decodeJobRows(this.stateDatabase.db.prepare(`
-      SELECT * FROM jobs WHERE status='retry_wait' AND kind IN ('upload','history_upload')
+      SELECT * FROM jobs WHERE status='retry_wait' AND kind IN ('upload','history_upload','quality_upload')
       AND json_extract(payload_json,'$.dailyQuotaRetryAt')=not_before AND ${RECOVERY_NOT_STOPPED_SQL}
       ORDER BY not_before ASC LIMIT 1000
     `).all(), 'quota uploads');
@@ -907,7 +907,7 @@ export class PersistentJobStore implements JobRepository {
   delayQuotaUpload(id: string, retryAt: number, until: number) {
     return this.stateDatabase.db.prepare(`
       UPDATE jobs SET not_before=?,updated_at=?,payload_json=json_set(payload_json,'$.dailyQuotaRetryAt',?)
-      WHERE id=? AND kind IN ('upload','history_upload') AND status='retry_wait' AND not_before=?
+      WHERE id=? AND kind IN ('upload','history_upload','quality_upload') AND status='retry_wait' AND not_before=?
         AND json_extract(payload_json,'$.dailyQuotaRetryAt')=? AND ${RECOVERY_NOT_STOPPED_SQL}
     `).run(until,this.now(),until,id,retryAt,retryAt).changes === 1;
   }
@@ -917,7 +917,7 @@ export class PersistentJobStore implements JobRepository {
     return this.stateDatabase.db.prepare(`
       UPDATE jobs SET status='pending', not_before=?, updated_at=?, last_error=NULL,
         payload_json=json_remove(payload_json,'$.dailyQuotaRetryAt')
-      WHERE id=? AND kind IN ('upload','history_upload') AND status='retry_wait'
+      WHERE id=? AND kind IN ('upload','history_upload','quality_upload') AND status='retry_wait'
         AND not_before=? AND json_extract(payload_json,'$.dailyQuotaRetryAt')=?
         AND ${RECOVERY_NOT_STOPPED_SQL}
     `).run(now, now, id, retryAt, retryAt).changes === 1;
@@ -1129,6 +1129,17 @@ export class PersistentJobStore implements JobRepository {
         ))
         AND (
           kind='download'
+          OR (kind='upload' AND status IN ('manual_wait','failed')
+            AND json_extract(payload_json,'$.remoteErrorCode') IN ('UserDayFlowOverLimited','DailyFlowLimitExceeded')
+            AND json_extract(payload_json,'$.failureStorage') IS NULL
+            AND json_extract(payload_json,'$.quotaReviewed') IS NULL
+            AND json_extract(payload_json,'$.encodingRetry') IS NULL
+            AND json_extract(payload_json,'$.conflictCandidate') IS NULL)
+          OR (kind='upload' AND status IN ('manual_wait','failed')
+            AND json_extract(payload_json,'$.conflictCandidateOnly')=1
+            AND json_extract(payload_json,'$.conflictCandidate') IS NULL
+            AND json_extract(payload_json,'$.encodingRetry') IS NULL
+            AND json_extract(payload_json,'$.recoveryAssessment.kind')='partial_remote_state')
           OR json_type(payload_json, '$.recoveryAssessment') IS NULL
           OR (json_extract(payload_json, '$.recoveryAssessment.kind')='manual_review'
             AND COALESCE(json_extract(payload_json, '$.recoveryEvidenceChecked'), 0)=0)

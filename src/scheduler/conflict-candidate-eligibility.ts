@@ -1,3 +1,4 @@
+import { needsUploadRepair, readCause } from '../failure-diagnosis.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { TransferSessionRepository } from '../repositories/transfer-sessions.js';
@@ -6,8 +7,11 @@ import type { RecoveryIssueKind } from '../recovery-policy.js';
 import type { RecoveryAssessment } from './recovery-contracts.js';
 export function inspectConflictCandidateEligibility(transfers: Pick<TransferSessionRepository, 'get' | 'listFiles'>, job: PersistentJobRecord, assessment: RecoveryAssessment | null) {
     const payload = job.payload;
-    if (!job || !payload || job.kind !== "upload" || payload.historyOnly) {
+    if (!job || !payload || job.kind !== "upload" || payload.historyOnly || payload.conflictCandidateOnly) {
       return { eligible: false, reason: "只有普通归档上传可以生成冲突候选", fileCount: 0, totalBytes: 0 };
+    }
+    if (assessment?.remoteStatus !== 'mismatch' && assessment?.remoteStatus !== 'mixed' && needsUploadRepair(readCause(payload.failureCause) || 'unknown')) {
+      return {eligible:false,reason:'请先处理上传限制，再复核文件',fileCount:0,totalBytes:0};
     }
     const allowedKinds = new Set<RecoveryIssueKind>([
       "remote_size_conflict",

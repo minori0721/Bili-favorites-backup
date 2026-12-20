@@ -1,4 +1,6 @@
 import { UploadTask } from '../tasks.js';
+import { candidateScope, readCandidateProgress } from '../candidate-progress.js';
+import { storageIdentity } from '../failure-diagnosis.js';
 import type { StateManager, FavoriteRelation } from '../state.js';
 import type { ConfigStore } from '../config.js';
 import type { JobRepository } from '../repositories/jobs.js';
@@ -141,6 +143,9 @@ export function createUploadTaskFactory(deps: Dependencies) {
     uploadTask.assertExecutionCurrent = () => {
       assertCurrent();
       if (!uploadTask.persistentJobId) return;
+      if (uploadTask.conflictCandidateAttempted && storageIdentity(uploadTask.config) !== storageIdentity(deps.configStore.get())) {
+        throw staleExecution('Candidate storage changed');
+      }
       const live = deps.jobStore.findById(uploadTask.persistentJobId);
       if (!live || live.leaseOwner !== deps.leaseOwner || !['leased', 'running'].includes(live.status)
         || (uploadTask.sessionId && (live.payload.sessionId !== uploadTask.sessionId
@@ -166,15 +171,37 @@ export function createUploadTaskFactory(deps: Dependencies) {
       } })) throw new Error('Upload task disappeared before content checkpoint');
     };
     uploadTask.onConflictCandidateUploading = (task) => {
-      assertCurrent();
+      task.assertExecutionCurrent?.();
       deps.restoreConflictCandidateExistingArchive(task);
       if (!task.persistentJobId) return;
       const current = deps.jobStore.findById(task.persistentJobId);
       if (!current) return;
-      deps.jobStore.updatePayload(task.persistentJobId, {
-        ...current.payload,
-        lifecycleState: "conflict_candidate",
-      });
+      const storage = storageIdentity(task.config);
+      const payload = {...current.payload, conflictCandidateOnly:true,
+        conflictCandidateId:task.conflictCandidateId, conflictCandidateRemotePath:task.conflictCandidateRemotePath};
+      const scope = candidateScope(payload,storage);
+      if (!scope || (current.payload.failureStorage && current.payload.failureStorage !== storage)) {
+        throw new Error('候选上传目标已变化，请重新检查');
+      }
+      const progress = readCandidateProgress(current.payload.candidateProgress,scope);
+      task.candidateProgress = progress;
+      if (!deps.jobStore.updatePayload(task.persistentJobId, {
+        ...payload, lifecycleState:'conflict_candidate', candidateProgress:progress,
+        failureStorage:storage, failureStage:'candidate', recoveryAssessment:undefined,
+        recoveryEvidenceChecked:false, verifiedPages:progress.files.filter(f=>f.state!=='accepted').length,
+      })) throw staleExecution('Candidate task disappeared');
+      task.onCandidateFile = file => {
+        task.assertExecutionCurrent?.();
+        const live = deps.jobStore.findById(current.id);
+        if (!live || candidateScope(live.payload,storageIdentity(deps.configStore.get())) !== scope
+          || !live.payload.conflictCandidateOnly) throw staleExecution('Candidate scope changed');
+        const previous = progress.files.findIndex(f=>f.relativePath===file.relativePath);
+        if (previous < 0) progress.files.push(file);
+        else progress.files[previous] = file;
+        if (!deps.jobStore.updatePayload(live.id, {...live.payload, candidateProgress:progress,
+          totalPages:task.files?.length, verifiedPages:progress.files.filter(f=>f.state!=='accepted').length,
+        })) throw staleExecution('Candidate checkpoint was not saved');
+      };
     };
     return uploadTask;
   }

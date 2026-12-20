@@ -351,7 +351,9 @@ export function createRecoveryCenter({root: document, api, queueSnapshots, media
       if (selection || ['resume_missing','quota_retry','quota_later'].includes(action.id)) {
         const targets = (selection || [issue]).map(({id,revision})=>({id,revision}));
         if (selection || action.id === 'resume_missing') {
-          const confirmed = await confirmAction({title:action.label, message:'将处理选中的 ' + targets.length + ' 个任务。',
+          const confirmed = await confirmAction({title:action.label, message:issue.stage === 'candidate' && action.id === 'resume_missing'
+              ? '继续上传「'+recoveryIssueTargetTitle(issue)+'」的现有候选？'
+              : '将处理选中的 ' + targets.length + ' 个任务。',
             detail:action.description, confirmText:'确认执行', danger:false, trigger});
           if (!confirmed) return;
         }
@@ -522,7 +524,10 @@ export function createRecoveryCenter({root: document, api, queueSnapshots, media
       const targetFields = [
         ['来源收藏夹', issue.folderTitle || '系统级任务'],
         ['UP主 / BV', recoveryIssueTargetMeta(issue)],
-        ['文件', issue.fileName || '未指定'],
+        ...(issue.stage === 'candidate' && issue.totalPages && issue.verifiedPages != null
+          ? [['候选目录可见', issue.verifiedPages + ' / ' + issue.totalPages + ' 个分 P']] : []),
+        [issue.stage === 'candidate' && issue.fileName && issue.recommendedAction?.id === 'resume_missing' ? '首个缺失文件' : '文件',
+          issue.fileName || (issue.stage === 'candidate' ? '整组文件' : '未指定')],
       ];
       if (Number.isFinite(Number(issue.expectedSize)) || Number.isFinite(Number(issue.observedSize))) {
         const expected = Number.isFinite(Number(issue.expectedSize)) ? formatBytes(Number(issue.expectedSize)) : '未知';

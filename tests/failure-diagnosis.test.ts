@@ -7,7 +7,8 @@ import assert from 'node:assert/strict';
 import { StateDatabase } from '../src/database.js';
 import { PersistentJobStore } from '../src/job-store.js';
 import { providerCode, diagnose, knownCode } from '../src/failure-diagnosis.js';
-import { quotaIssue } from '../src/scheduler/diagnosed-recovery.js';
+import { classifyUploadError } from '../src/upload-health.js';
+import { diagnosedUpload, quotaIssue } from '../src/scheduler/diagnosed-recovery.js';
 
 test('driver specific codes require context and never echo unknown fields',()=>{
   for (const [message,cause] of [
@@ -81,4 +82,50 @@ test('schema 12 upgrade preserves a queued job and only closes failures for the 
     if (db.db.open) db.db.close();
     await removeTestDir(root);
   }
+});
+
+test('nested driver errors keep the specific signal across transport wrappers',()=>{
+  const cases = {
+    UserDayFlowOverLimited:'quota',UserFlowOverLimited:'flow',RequestTooFrequently:'rate',
+    ExceedMaxConcurrency:'concurrency',NoEnoughSpace:'capacity',EntityTooLarge:'size',
+    RequestEntityTooLarge:'proxy',InvalidSessionKey:'grant',AccessDenied:'permission',
+    InvalidName:'name',PathTooLong:'length',StorageNotFound:'path',ServiceUnavailable:'service',
+    NoSuchUpload:'session','baidu_netdisk errno:-6':'grant','quark_open errno:11001':'grant',
+    'pikpak ErrorCode: 4126':'grant','123pan code:429':'rate','139yun authorization has expired':'grant',
+    '115_open refresh token expired':'grant',rateLimitExceeded:'rate',UploadSingleFileOverLimited:'size',
+  };
+  for (const [signal,cause] of Object.entries(cases)) {
+    for (const prefix of ['', 'InternalError: ', 'failed to upload file: ', 'path: /folder/a.mp4 error: ']) {
+      const body=prefix+signal;
+      for (const input of [{body},{remoteErrorCode:providerCode(body)},{headers:{'x-error-code':'InternalError'},body}]) {
+        const result=classifyUploadError({status:500,...input},'/upload');
+        assert.equal(diagnose(result),cause,body);
+        assert.equal(result.code==='REMOTE_SINGLE_FILE_SIZE_LIMIT',cause==='size',body);
+      }
+    }
+  }
+  assert.equal(providerCode('Too many requests: UserDayFlowOverLimited'),'UserDayFlowOverLimited');
+  for (const message of ['filename: UserDayFlowOverLimited.mp4','/files/AccessDenied','https://example.invalid/?k=SlowDown',
+    'path: /folder/InvalidName error: unrecognized','{"filename":"SlowDown","code":"unrecognized"}']) {
+    assert.equal(providerCode(message),undefined,message);
+  }
+  for (const code of ['EACCES','EPERM','EROFS']) assert.equal(diagnose(classifyUploadError({code},'/a')),'local_permission');
+  assert.equal(diagnose(classifyUploadError({status:403},'/a')),'permission');
+});
+
+test('a readable candidate directory does not prove write restrictions have been lifted',()=>{
+  const db = new StateDatabase(':memory:');
+  try {
+    const jobs=new PersistentJobStore(db);
+    for (const failureCause of ['size','name','length','disk','local_permission','permission','capacity','grant','quota']) {
+      const job=jobs.enqueue({kind:'upload',initialStatus:'manual_wait',dedupeKey:failureCause,userId:'u',
+        payload:{failureCause,failureStorage:'storage',remotePath:'/d',conflictCandidateOnly:true,conflictCandidateId:'keep',
+          conflictCandidateRemotePath:'/d/_conflicts/keep',recoveryEvidenceChecked:true,
+          recoveryAssessment:{kind:'manual_review',remoteStatus:'mixed',candidateReview:'snapshot'}}});
+      const issue=diagnosedUpload(job,quotaIssue(job,'storage'),'storage');
+      const actions=issue.availableActions.map(a=>a.id);
+      assert.equal(actions.includes('resume_missing'),!['size','name','length'].includes(failureCause),failureCause);
+      assert.equal(issue.recommendedAction?.id==='resume_missing',failureCause==='quota',failureCause);
+    }
+  } finally {db.close();}
 });

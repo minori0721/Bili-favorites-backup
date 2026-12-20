@@ -1,4 +1,4 @@
-import { knownCode, providerCode } from './failure-diagnosis.js';
+import { diagnose, knownCode, providerCode } from './failure-diagnosis.js';
 import { safeErrorSummary, sanitizeDiagnosticText } from "./diagnostics.js";
 
 function fields(value: unknown): Record<string, unknown> {
@@ -160,10 +160,12 @@ export function extractRemoteErrorCode(input: unknown) {
     .find((value) => isSafeProviderCode(value));
   const carriedCode = [error?.remoteErrorCode, error?.providerErrorCode, error?.errorCode]
     .find((value) => isSafeProviderCode(value));
-  const value = headerCode ?? carriedCode;
-  if (value) return knownCode(value) || String(value).trim().slice(0, 81);
-  const body = error.responseBody ?? error.body;
-  return typeof body === 'string' || Buffer.isBuffer(body) ? providerCode(body.toString()) : undefined;
+  const explicit = knownCode(headerCode) || knownCode(carriedCode);
+  if (explicit && diagnose({remoteErrorCode:explicit}) !== 'service') return explicit;
+  const body = error.responseBody ?? error.body ?? fields(error.response).body;
+  const nested = typeof body === 'string' || Buffer.isBuffer(body) ? providerCode(body.toString()) : undefined;
+  const fallback = headerCode ?? carriedCode;
+  return nested || explicit || (fallback ? String(fallback).trim().slice(0, 81) : undefined);
 }
 
 function uploadErrorDetails(input: unknown) {
@@ -182,6 +184,8 @@ function uploadErrorDetails(input: unknown) {
 
 export function isSingleFileSizeLimitError(input: unknown) {
   const error = fields(input);
+  const remoteErrorCode = knownCode(extractRemoteErrorCode(error));
+  if (remoteErrorCode) return diagnose({remoteErrorCode}) === 'size';
   const detail = uploadErrorDetails(error);
   return new RegExp([
     REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE,
@@ -190,7 +194,7 @@ export function isSingleFileSizeLimitError(input: unknown) {
     "SingleFileOverLimit",
     "single[^\\n]{0,80}file[^\\n]{0,80}(size|over)[^\\n]{0,80}limit",
     "file[^\\n]{0,80}size[^\\n]{0,80}(exceed|over|limit)",
-    "upload[^\\n]{0,80}file[^\\n]{0,80}(exceed|over|limit)",
+    "upload[^\\n]{0,80}file (?:is )?too large",
   ].join("|"), "i").test(detail);
 }
 

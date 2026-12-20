@@ -587,6 +587,7 @@ export class SchedulerRuntime implements SchedulerControl {
       dispatchPersistentJobs: () => this.dispatchPersistentJobs(),
     });
     this.encodingRecoveryWorkflow = createEncodingRecoveryHandlers({
+      random: this.random,
       configStore: this.configStore, stateManager: this.stateManager, jobStore: this.jobStore,
       leaseOwner: this.leaseOwner, now: () => this.now(), cleanup: (bvid, dir) => this.localCleanup.request(bvid, dir),
       uploadHealth: () => this.transferRuntime.circuit.getSnapshot(),

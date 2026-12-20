@@ -12,7 +12,7 @@ const signals = {
   concurrency: ['并发请求过多', '减少同时进行的上传，稍后继续。', 'ExceedMaxConcurrency'],
   capacity: ['存储空间不足', '检查网盘剩余容量和 OpenList 临时目录，释放空间后再继续。',
     'InsufficientStorage NoEnoughSpace ExceedCapacityForbidden storageQuotaExceeded quotaLimitReached insufficient_space'],
-  size: ['单个文件过大', '检查网盘单文件限制和分片配置，也可选择更低画质。', 'EntityTooLarge FileSizeExceeded SingleFileSizeOverLimit'],
+  size: ['单个文件过大', '检查网盘单文件限制和分片配置，也可选择更低画质。', 'EntityTooLarge FileSizeExceeded SingleFileSizeOverLimit UploadSingleFileOverLimited SingleFileOverLimit'],
   proxy: ['上传请求过大', '检查反向代理和存储服务的请求大小限制，再复核文件。', 'RequestEntityTooLarge'],
   login: ['存储登录失效', '核对 BFB 的存储账号和登录状态，恢复后重新检查。', ''],
   grant: ['网盘授权失效', '在 OpenList 或 AList 的对应挂载中重新授权，再检查远端。',
@@ -27,6 +27,8 @@ const signals = {
   visibility: ['等待确认上传结果', '网盘已接受上传，等待文件可见，暂不重复提交。', ''],
   conflict: ['远端文件存在冲突', '核对两个版本后再决定是否采用候选。', ''],
   local: ['本地文件不可用', '检查本地文件和下载目录，必要时重新下载。', ''],
+  local_permission: ['本地目录无法读写', '检查 BFB 的下载目录、挂载读写权限和运行用户。', ''],
+  unsupported: ['存储不支持当前复核方式', '检查存储接口和挂载配置后重新复核。', ''],
   disk: ['本地磁盘空间不足', '检查 BFB 数据目录及下载缓存所在磁盘，释放空间后重试。', ''],
   unavailable: ['视频暂不可用', '等待来源恢复后复核。', ''],
   account: ['需要可用的 B 站账号', '检查账号登录状态和视频访问权限。', ''],
@@ -46,9 +48,11 @@ for (const code of ['baidu:111','baidu:-6','baidu:20016','baidu:20017','quark:11
 codes.set('123:429', {code:'123:429', cause:'rate'});
 
 export function providerCode(message: string): string | undefined {
-  const source = message.slice(0, 8192).replace(/\b(?:filename|file name|path)\b\s*[:=]?\s*(?:"[^"]*"|[^,;\n]+)/gi,' ');
+  const source = message.slice(0, 8192)
+    .replace(/\b(?:filename|file name|path)\b["']?\s*[:=]?\s*(?:"[^"]*"|'[^']*'|[^,;\n]*?(?=\s+(?:error|cause|code|reason)\s*[:=]|[,;\n]|$))/gi,' ')
+    .replace(/https?:\/\/\S+|\S*[\\/]\S*/gi, ' ');
   const baidu = /(?:pan\.baidu\.com|baidu_netdisk|百度网盘)/i.test(source) && /\berrno["']?\s*[:=]\s*(-?\d+)\b/i.exec(source);
-  if (baidu) return codes.get('baidu:' + baidu[1])?.code;
+  if (baidu && codes.has('baidu:' + baidu[1])) return codes.get('baidu:' + baidu[1])?.code;
   if (/quark_open|夸克开放/i.test(source)) {
     if (/\berrno["']?\s*[:=]\s*11001\b/i.test(source)) return 'quark:11001';
     if (/\berrno["']?\s*[:=]\s*14001\b/i.test(source) && /access_token/i.test(source)) return 'quark:14001';
@@ -62,14 +66,17 @@ export function providerCode(message: string): string | undefined {
   if (/\b115[_ ]?open\b|115网盘/i.test(source) && /(?:refresh[_ ]?token|授权).{0,20}(?:expired|invalid|失效)/i.test(source)) return '115:expired';
   if (/\b(?:uploadid expired|upload id expired)\b/i.test(source)) return 'UploadIdExpired';
   if (/\bstorage not found\b/i.test(source)) return 'StorageNotFound';
-  if (/\btoo many requests\b/i.test(source)) return 'TooManyRequests';
+
   if (/\b(?:authentication expired|authorization has expired|failed to refresh token)\b/i.test(source)) return 'AuthenticationExpired';
   // Never interpret a path component, file name or query parameter as a code.
-  const cleaned = source.replace(/https?:\/\/\S+|\S*[\\/]\S*/gi, ' ');
-  for (const match of cleaned.matchAll(/(?:^|[\s,:{"])([a-z][a-z0-9_.-]{2,80})(?=$|[\s,:}"])/gi)) {
+  let fallback: string | undefined;
+  for (const match of source.matchAll(/(?:^|[\s,:{"])([a-z][a-z0-9_.-]{2,80})(?=$|[\s,:}"])/gi)) {
     const code = codes.get(match[1].toLowerCase());
-    if (code) return code.code;
+    if (!code) continue;
+    if (code.cause !== 'service') return code.code;
+    fallback = code.code;
   }
+  return /\btoo many requests\b/i.test(source) ? 'TooManyRequests' : fallback;
 }
 
 export function knownCode(value: unknown) {
@@ -84,13 +91,15 @@ export function diagnose(input: {remoteErrorCode?: unknown; code?: unknown; stat
   if (reason === 'REMOTE_SINGLE_FILE_SIZE_LIMIT') return 'size';
   if (reason === 'ENOSPC' || /\bENOSPC\b/.test(message)) return 'disk';
   if (reason === 'ENAMETOOLONG' || /\bENAMETOOLONG\b/.test(message)) return 'length';
-  if (['EACCES','EROFS','EPERM'].includes(reason)) return 'permission';
-  if (reason === 'ENOENT') return 'local';
+  if (['EACCES','EROFS','EPERM'].includes(reason)) return 'local_permission';
+  if (['ECONNRESET','ETIMEDOUT','ECONNREFUSED','ENOTFOUND'].includes(reason)) return 'network';
+  if (reason === 'ENOENT' || reason.startsWith('LOCAL_UPLOAD_')) return 'local';
   switch (input.kind) {
     case 'local_file_missing': case 'local_file_changed': return 'local';
     case 'remote_size_limit': return 'size';
     case 'remote_size_conflict': case 'unknown_same_size': case 'conflict_candidate_ready': return 'conflict';
     case 'remote_visibility_timeout': case 'remote_visibility_stalled': return 'visibility';
+    case 'remote_unsupported': return 'unsupported';
     case 'remote_permission': return 'permission';
     case 'remote_connection': return 'network';
     case 'recovery_source_wait': case 'access_probe': return 'unavailable';
@@ -112,6 +121,27 @@ export function diagnose(input: {remoteErrorCode?: unknown; code?: unknown; stat
   if (input.category === 'rate_limit') return 'rate';
   if (input.category === 'auth') return 'login';
   return 'unknown';
+}
+
+// Keep the latest read result separate from the last failed write.
+export function inspectionCause(review: {operation?:unknown; failureCategory?:unknown; inspectionStatus?:unknown;
+  remoteStatus?:unknown; localStatus?:unknown; kind?:unknown}, candidate=false): FailureCause | undefined {
+  if (candidate && review.remoteStatus === 'mismatch') return 'conflict';
+  if (review.operation === 'inspect' && review.failureCategory) {
+    if (review.failureCategory === 'permission') return review.inspectionStatus === 401 ? 'login' : 'permission';
+    if (review.failureCategory === 'unsupported') return 'unsupported';
+    if (review.failureCategory === 'transient') return 'network';
+    return 'unknown';
+  }
+  if (candidate && review.operation === 'inspect' && review.remoteStatus === 'missing') return 'visibility';
+  if (candidate && ['missing','changed'].includes(String(review.localStatus))) return 'local';
+  if (['remote_permission','remote_connection','remote_unsupported','remote_unknown'].includes(String(review.kind))) {
+    return diagnose({kind:review.kind});
+  }
+}
+
+export function needsUploadRepair(cause: FailureCause) {
+  return ['capacity','disk','local_permission','grant','login','permission','proxy','path','name','length','flow','size'].includes(cause);
 }
 
 export function readCause(value: unknown): FailureCause | undefined {

@@ -1,3 +1,4 @@
+import {diagnosedUpload} from '../../src/scheduler/diagnosed-recovery.js';
 import express from "express";
 import type { Socket } from "node:net";
 import path from 'node:path';
@@ -45,7 +46,7 @@ type TestState = {
   storageCheckCount: number;
   storageCheckBody: unknown;
   storageCheckMode: "ok" | "path_error";
-  queueBoardMode: "empty" | "manual_wait" | "media_retry" | "partial_upload" | "daily_quota" | "grouped";
+  queueBoardMode: "empty" | "manual_wait" | "media_retry" | "partial_upload" | "daily_quota" | "grouped" | "candidate_resume" | "candidate_denied";
   onlineNavigationCount: number;
   onlineItemQueries: string[];
   mediaProbeStartCount: number;
@@ -299,6 +300,8 @@ app.post("/__test/reset", async (request, response) => {
   if (request.body?.storageCheckMode === "path_error") state.storageCheckMode = "path_error";
   if (request.body?.queueBoardMode === "manual_wait") state.queueBoardMode = "manual_wait";
   if (request.body?.queueBoardMode === "media_retry") state.queueBoardMode = "media_retry";
+  if (request.body?.queueBoardMode === "candidate_denied") state.queueBoardMode = "candidate_denied";
+  if (request.body?.queueBoardMode === "candidate_resume") state.queueBoardMode = "candidate_resume";
   if (request.body?.queueBoardMode === "grouped") state.queueBoardMode = "grouped";
   if (request.body?.queueBoardMode === "daily_quota") state.queueBoardMode = "daily_quota";
   if (request.body?.queueBoardMode === "partial_upload") state.queueBoardMode = "partial_upload";
@@ -727,6 +730,7 @@ app.get("/api/queue/state", (_request, response) => {
   const disposition = candidateIssue
     ? "intentional_confirmation"
     : (["visibility", "source_wait", "evidence_wait"].includes(state.recoveryIssueKind) ? "background" : "action_required");
+  const resume = {id:'resume_missing',label:'继续现有候选',description:'将沿用候选目录中缺少回执的同名同大小文件，请先确认这些文件属于本次任务。'};
   const visibleIssues = disposition === "background" ? [] : issues.map((issue) => ({ ...issue, disposition }));
   response.json(ok({
     downloadPending: [], downloadRunning: [], uploadPending: queueItems, uploadRunning: [],
@@ -737,7 +741,21 @@ app.get("/api/queue/state", (_request, response) => {
       detail: "没有运行中的任务",
       queuedActions: [],
     },
-    issues: state.queueBoardMode === 'grouped' ? [1,2].map(n=>({...visibleIssues[0], id:'upload.'+n, revision:'rev'+n,
+    issues: state.queueBoardMode === 'candidate_denied' && visibleIssues.length ? [diagnosedUpload({
+      id:'test-recovery',kind:'upload',status:'manual_wait',dedupeKey:'test',priority:0,attempts:0,maxAttempts:3,
+      notBefore:0,createdAt:1,updatedAt:2,payload:{conflictCandidateOnly:true,failureCause:'quota',recoveryEvidenceChecked:true,
+        recoveryAssessment:{kind:'manual_review',operation:'inspect',inspectionStatus:403,failureCategory:'permission',
+          summary:'读取候选目录被拒绝，请检查登录状态和目录权限。',fileName:'P13.mp4'}}},
+      {id:'upload.test-recovery',kind:'manual_review',severity:'warning',title:'',summary:'',fileName:'P13.mp4',
+        disposition:'action_required',occurredAt:visibleIssues[0].occurredAt,folderTitle:'测试收藏夹',upperName:'测试UP主',
+        bvid:visibleIssues[0].bvid,videoTitle:'多分 P 归档测试',protectedFacts:visibleIssues[0].protectedFacts,
+        safeDiagnostic:'{}',availableActions:[]})]
+      : state.queueBoardMode === 'candidate_resume' && visibleIssues.length ? [{...visibleIssues[0],
+      stage:'candidate',cause:'quota',kind:'manual_review',title:'上次上传超出每日流量限额',revision:'legacy12',
+      summary:'候选目录中有 12/16 个同名且大小一致的文件，还缺 4 个。 其中 12 个缺少上传回执，请确认来源后再继续。',
+      videoTitle:'多分 P 归档测试',fileName:'P13.mp4',verifiedPages:12,totalPages:16,
+      recommendedAction:resume,availableActions:[resume,{id:'recheck',label:'重新检查候选目录'},{id:'abandon_attempt',label:'停止本次尝试'}]}]
+      : state.queueBoardMode === 'grouped' ? [1,2].map(n=>({...visibleIssues[0], id:'upload.'+n, revision:'rev'+n,
       groupKey:'test', cause:'capacity', videoTitle:'测试视频 '+n, title:'存储空间不足', summary:'请检查网盘剩余容量，释放空间后再继续。',
       availableActions:[...visibleIssues[0].availableActions,{id:'resume_missing',label:'复核并续传',description:'仅上传确认缺失的文件'}]})) : visibleIssues,
     backgroundRecoveries: state.queueBoardMode === 'grouped' ? [{...issues[0],id:'upload.auto',revision:'auto1',cause:'quota',

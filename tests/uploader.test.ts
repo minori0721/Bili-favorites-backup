@@ -1955,3 +1955,20 @@ test("verifyUploadedFile retries delayed visibility and rejects mismatched size"
     UploadOperationError
   );
 });
+
+for (const status of [400,422]) test('WebDAV '+status+' with nested quota does not resend with fewer headers', async()=>{
+  const runtime=await createTestDir('quota-header-retry');
+  const server=await startWebDavServer({failPutName:'video.mp4',failPutStatus:status,
+    failPutBody:'{"message":"InternalError: UserDayFlowOverLimited"}'});
+  try {
+    await fs.promises.writeFile(path.join(runtime,'video.mp4'),'payload');
+    await assert.rejects(uploadWithAList(runtime,'/target',testConfig({alistUrl:server.url}),{
+      cleanupLocal:false,files:['video.mp4'],verificationDelaysMs:[0],log:noopLog,
+    }),error=>{
+      assert.ok(error instanceof UploadOperationError);
+      assert.equal(error.uploadFailure.remoteErrorCode,'UserDayFlowOverLimited');
+      return true;
+    });
+    assert.equal(server.puts.length,1);
+  } finally {await server.close();await removeTestDir(runtime);}
+});

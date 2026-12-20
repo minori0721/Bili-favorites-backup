@@ -1,11 +1,12 @@
-import { diagnose, storageIdentity, causeLabel } from '../failure-diagnosis.js';
+import { knownCode, needsUploadRepair, diagnose, storageIdentity, causeLabel } from '../failure-diagnosis.js';
 import { UploadTask, QualityUpgradeUploadReplaceTask, QualityUpgradeReplaceTask, QualityUpgradeCleanupTask, type QualityUpgradeTask } from '../tasks.js';
 import type { JobRepository } from '../repositories/jobs.js';
 import { logManager } from '../logger.js';
 import { sanitizeUploadText, REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE, type UploadFailureInfo, type UploadCircuitBreaker } from '../upload-health.js';
 import { strictEncodingDiagnosticPatch, strictQualityDiagnosticPatch } from '../download-session.js';
 import { serializeQualityUpgrade } from './quality-rules.js';
-import { dailyUploadDelay, isDailyUploadQuota, computeQualityCleanupRetryDelayMs, computeUploadSessionRetryDelayMs, ISOLATED_DETERMINISTIC_UPLOAD_RETRY_MS } from './retry-policy.js';
+import { deferQuotaUpload } from './quota-upload.js';
+import { isDailyUploadQuota, computeQualityCleanupRetryDelayMs, computeUploadSessionRetryDelayMs, ISOLATED_DETERMINISTIC_UPLOAD_RETRY_MS } from './retry-policy.js';
 import { readTaskFailure } from './task-failure.js';
 type QualityUploadPhaseTask = QualityUpgradeUploadReplaceTask | QualityUpgradeReplaceTask | QualityUpgradeCleanupTask;
 type Upload = UploadTask | QualityUploadPhaseTask;
@@ -55,24 +56,14 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
           failureTransport: task.config.uploadTransport || 'webdav',
           failureStage: task.conflictCandidateAttempted ? 'candidate' : 'upload' } : {}),
       };
-      if (task instanceof UploadTask && task.persistentJobId && !task.reuploadPermissionUsed
-        && isDailyUploadQuota(failure.remoteErrorCode)) {
-        const live = deps.jobStore.findById(task.persistentJobId);
-        if (live && live.leaseOwner === deps.leaseOwner) {
-          const round = Math.min(4, (Number(live.payload.dailyQuotaRound) || 0) + 1);
-          const retryAt = deps.now() + dailyUploadDelay(round, deps.random);
-          const files = task.sessionId && !task.conflictCandidateAttempted
-            ? task.transferSessionStore?.listFiles(task.sessionId, task.sessionGeneration) : undefined;
-          const progress = files && files.length > 1
-            ? ` · 已确认 ${files.filter(file => file.status === 'verified').length}/${files.length} 个分 P` : '';
-          const summary = '网盘每日流量已达上限，等待额度恢复' + progress;
-          if (deps.jobStore.defer(live.id, deps.leaseOwner, summary, retryAt, {
-            ...live.payload, ...diagnosis, dailyQuotaRound: round, dailyQuotaRetryAt: retryAt, remoteErrorCode: failure.remoteErrorCode,
-          })) {
-            logManager.push({ timestamp: new Date().toISOString(), type: 'upload', level: 'warn',
-              summary: `${task.bvid} ${summary}`, raw: `${failure.remoteErrorCode} next=${new Date(retryAt).toISOString()}`,
-              bvid: task.bvid, simpleVisible: true });
-          }
+      if ((task instanceof UploadTask || task instanceof QualityUpgradeUploadReplaceTask)
+        && !error.encodingValidation && !error.qualityValidation && isDailyUploadQuota(failure.remoteErrorCode)) {
+        const quality = task instanceof QualityUpgradeUploadReplaceTask;
+        const retryAt = deferQuotaUpload(deps, task, failure, quality ? deps.serializeQualityUpgrade(task.control) : {});
+        if (quality && retryAt) {
+          task.retryAt = retryAt;
+          task.control.qualityStageLabel = '等待网盘额度恢复';
+          deps.syncQualityUpgradeControl(task, 'retry_wait');
         }
         deps.downloadQueue.poke();
         deps.dispatchPersistentJobs();
@@ -95,14 +86,14 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
       const strictQualityFailure = Boolean(error?.qualityValidation);
       const manualConflict = !isQualityUploadPhaseTask(task)
         && failure.category === "deterministic"
-        && failure.status === 409;
+        && failure.status === 409 && !knownCode(failure.remoteErrorCode)
+        && failure.code !== REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE;
       const remoteSizeLimit = !isQualityUploadPhaseTask(task)
         && failure.code === REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE;
       const remoteWriteRejected = !isQualityUploadPhaseTask(task)
+        && !['rate','concurrency','service','session'].includes(cause)
         && failure.remoteWriteEvidence === "target_missing_parent_visible";
-      const needsRepair = task instanceof UploadTask && !task.conflictCandidateAttempted
-        && (['capacity','disk','grant','proxy','path','name','length','flow'].includes(cause)
-          || (cause === 'permission' && Boolean(failure.remoteErrorCode)));
+      const needsRepair = task instanceof UploadTask && !remoteSizeLimit && needsUploadRepair(cause);
       const authorizedRecovery = task instanceof UploadTask && task.reuploadPermissionUsed;
       if (!manualConflict && !remoteSizeLimit && !remoteWriteRejected && !needsRepair) logTaskError(task, error);
       if (isQualityUploadPhaseTask(task)) {
@@ -133,12 +124,15 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
             ...deps.serializeQualityUpgrade(task.control),
             qualityFailure,
           };
-          if (strictEncodingFailure || strictQualityFailure) {
+          const blockedUpload = task instanceof QualityUpgradeUploadReplaceTask && needsUploadRepair(cause);
+          if (strictEncodingFailure || strictQualityFailure || blockedUpload) {
             deps.jobStore.parkManualRecovery(task.persistentJobId, deps.leaseOwner, failure.summary, {
               ...qualityPayload,
+              failureCause: blockedUpload ? cause : undefined,
+              dailyQuotaRound:undefined, dailyQuotaRetryAt:undefined, remoteErrorCode:failure.remoteErrorCode,
               awaitingManualRecovery: true,
             });
-            task.control.qualityStageLabel = strictQualityFailure ? "画质不可用，等待选择" : "编码不可用，等待选择";
+            task.control.qualityStageLabel = blockedUpload ? causeLabel(cause) : strictQualityFailure ? "画质不可用，等待选择" : "编码不可用，等待选择";
             deps.syncQualityUpgradeControl(task, "error");
             task.control.onFailed?.(task.control, rawError);
             deps.dispatchPersistentJobs();
@@ -217,13 +211,14 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
             allowReupload: false,
             resumeOnly: true,
             manualRecoveryReason: failure.summary,
-            ...(needsRepair ? { recoveryEvidenceChecked: true } : {}),
+            ...(needsRepair ? { recoveryEvidenceChecked: !task.conflictCandidateAttempted } : {}),
             ...(failure.remoteErrorCode ? { remoteErrorCode: failure.remoteErrorCode } : {}),
             ...(failure.responseHeaders ? { responseHeaders: failure.responseHeaders } : {}),
             ...(failure.responseSnippet ? { responseSnippet: failure.responseSnippet } : {}),
             ...(failure.remoteWriteStatus ? { remoteWriteStatus: failure.remoteWriteStatus } : {}),
             ...(failure.remoteParentStatus ? { remoteParentStatus: failure.remoteParentStatus } : {}),
-            ...(assessment ? { recoveryAssessment: assessment } : {}),
+            ...(task.conflictCandidateAttempted ? {recoveryAssessment:undefined,recoveryEvidenceChecked:false}
+              : assessment ? { recoveryAssessment: assessment } : {}),
           });
             if (parked) {
             if (!task.historyOnly) {

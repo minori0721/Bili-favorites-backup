@@ -1,3 +1,4 @@
+import { knownCode } from './failure-diagnosis.js';
 import { isRecord } from './shared/api/value.js';
 import path from "node:path";
 import { Task } from "./queue.js";
@@ -579,6 +580,8 @@ export class UploadTask extends Task {
   conflictCandidateRemotePath?: string;
   conflictCandidateOnly = false;
   conflictCandidateAttempted = false;
+  candidateProgress?: import('./candidate-progress.js').CandidateProgress;
+  onCandidateFile?: (file: import('./candidate-progress.js').CandidateFile) => void;
   conflictCandidateReasonCode?: string;
   conflictCandidateReasonSummary?: string;
   transferSessionStore?: TransferSessionRepository;
@@ -771,6 +774,8 @@ export class UploadTask extends Task {
       const reasonSummary = sanitizeUploadText(failure.summary || detail.message || error, 500);
       const candidateEligible = this.uploadIntent === "normal_backup"
         && status === 409
+        && !knownCode(failure.remoteErrorCode || detail.remoteErrorCode)
+        && reasonCode !== 'REMOTE_SINGLE_FILE_SIZE_LIMIT'
         && !this.legacyConflictSideEffectsStarted
         && reasonCode !== "UPLOAD_LEGACY_CONFLICT_ARCHIVE_INTERRUPTED"
         && Boolean(this.conflictCandidateId && this.conflictCandidateRemotePath);
@@ -804,6 +809,9 @@ export class UploadTask extends Task {
         files: this.files,
         filenameMetadataByPath: this.filenameMetadataByPath,
         uploadIntent: "conflict_candidate",
+        assertCurrent: this.assertExecutionCurrent,
+        candidateProgress: this.candidateProgress,
+        onCandidateFile: this.onCandidateFile,
         bvid: this.bvid,
         userId: this.userId,
         mediaId: this.mediaId,

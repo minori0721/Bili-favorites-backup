@@ -54,6 +54,10 @@ export function createRecoveryActions(deps: Dependencies) {
         && action !== "redownload_with_encoding") {
         return { ok: false as const, status: 409, message: "编码替换正在进行，请等待替换下载、上传和远端确认完成" };
       }
+      if (currentJob?.payload.conflictCandidateOnly && !currentJob.payload.conflictCandidate
+        && !currentJob.payload.encodingRetry && !['recheck','abandon_attempt'].includes(action)) {
+        return {ok:false as const,status:409,message:'已有隔离候选，请复核后继续现有候选'};
+      }
       if (action === "abandon_attempt") {
         return deps.abandonRecoveryJob(jobId, ["upload", "history_upload"]);
       }

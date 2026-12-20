@@ -638,3 +638,123 @@ test('checking a capacity failure preserves manual resume unless a PUT was accep
     }
   } finally { await f.close(); }
 });
+
+test('legacy 4/12/16 quota failure only reviews candidate path and binds confirmation to the reviewed set',async t=>{
+  const f = await fixture();
+  try {
+    const names = ['v.mp4', ...Array.from({length:15},(_,i)=>'P'+String(i+2).padStart(2,'0')+'.mp4')];
+    for (const [i,name] of names.entries()) if (i) {
+      await fs.writeFile(path.join(f.directory,name),'media');
+      f.manifest.pages.push({index:i+1,cid:11+i,title:name,duration:1});
+      f.manifest.outputs.push({...f.manifest.outputs[0],relativePath:name,cid:11+i,pageIndex:i+1});
+    }
+    const stats = await Promise.all(names.map(n=>fs.stat(path.join(f.directory,n))));
+    const at = Math.ceil(Math.max(Date.now(),...stats.flatMap(s=>[s.mtimeMs,s.ctimeMs])));
+    t.mock.method(Date,'now',()=>at+1);
+    for (const output of f.manifest.outputs) output.verifiedAt=new Date(at).toISOString();
+    f.writeManifest();
+    const session = f.transfer('legacy-candidate',true);
+    for (const [i,name] of names.entries()) if (i) {
+      f.sessions.ensureFile(session.id,{relativePath:name,name,expectedSize:5},session.generation);
+      if(i<4) f.sessions.updateFile(session.id,name,{putAcceptedAt:100,status:'verified'},session.generation);
+    }
+    const dir = '/archive/_conflicts/upload-legacy';
+    const job = f.enqueue('legacy-candidate',{sessionId:session.id,sessionGeneration:session.generation,files:names,
+      conflictCandidateOnly:true,conflictCandidateId:'upload-legacy',conflictCandidateRemotePath:dir,
+      resumeOnly:true,remoteErrorCode:'UserDayFlowOverLimited',recoveryEvidenceChecked:true,
+      recoveryAssessment:{kind:'partial_remote_state',checkedAt:100,remoteStatus:'mixed',localStatus:'available',candidateEligible:true}});
+    assert.ok(f.jobs.listDueManualRecovery(['upload']).some(j=>j.id===job.id));
+    let count=12;
+    const inspect:Parameters<typeof runRecoveryBatch>[0]['inspect']=async(_,remote)=>{
+      assert.equal(path.posix.dirname(remote),dir);
+      return names.slice(0,count).includes(path.posix.basename(remote)) ? {status:'verified'} : {status:'missing',parentStatus:'visible'};
+    };
+    const issues=()=>[diagnosedUpload(f.jobs.findById(job.id)!,{
+      id:'upload.'+job.id,kind:'partial_remote_state',severity:'warning',title:'',summary:'',occurredAt:at,
+      protectedFacts:[],disposition:'action_required',availableActions:[recoveryActions.createCandidate()],
+      remoteErrorCode:'UserDayFlowOverLimited',safeDiagnostic:'{}',
+    },storageIdentity(testConfig()))];
+    assert.deepEqual(issues()[0].availableActions.map(a=>a.id),['recheck','abandon_attempt']);
+    const result=await f.assessment(inspect).assess(job.id,{allowAutomatic:true});
+    assert.equal(f.control.inspections,16);
+    assert.equal(f.control.dispatches,0);
+    assert.equal(result.assessment?.verifiedPages,12);
+    assert.equal(result.assessment?.unprovenPages,12);
+    assert.equal(result.assessment?.fileName,'P13.mp4');
+    const [issue]=issues();
+    assert.match(issue.summary,/12\/16/);
+    const live=f.jobs.findById(job.id)!;
+    const complete=diagnosedUpload({...live,payload:{...live.payload,recoveryAssessment:{
+      ...result.assessment,verifiedPages:16,fileName:undefined,remoteStatus:'verified',
+    }}},{...issue,fileName:'P05.mp4'},storageIdentity(testConfig()));
+    assert.equal(complete.fileName,undefined);
+    assert.match(issue.recommendedAction!.description,/缺少回执/);
+    const run=()=>runRecoveryBatch({jobs:f.jobs,sessions:f.sessions,locks:f.work.locks,config:()=>testConfig(),
+      issues,current:()=>true,eligible:()=>true,inspect,dispatch:()=>{f.control.dispatches++;},
+      recheck:async()=>assert.fail()},issue.id,'resume_missing',[issue]);
+    count=13;
+    const changed=await run();
+    assert.ok(!changed.ok && changed.status===409 && changed.message.includes("重新检查候选目录"));
+    assert.equal(f.jobs.findById(job.id)?.status,'manual_wait');
+    count=12;
+    const ok=await run();
+    assert.ok(ok.ok && ok.processed===1);
+    const queued=f.jobs.findById(job.id)!;
+    assert.equal(queued.status,'pending');
+    assert.equal(queued.payload.conflictCandidateOnly,true);
+    assert.equal(queued.payload.conflictCandidateRemotePath,dir);
+    assert.equal(queued.payload.verifiedPages,12);
+    assert.equal(f.control.dispatches,1);
+  } finally {await f.close();}
+});
+
+for (const reason of ['wrong-path','stale','unknown','mismatch','unreadable-parent','abandoned'] as const)
+test('candidate review stops on '+reason,async()=>{
+  const f=await fixture();
+  try {
+    const session=f.transfer('blocked',true);
+    const job=f.enqueue('blocked',{conflictCandidateOnly:true,conflictCandidateId:'keep',
+      conflictCandidateRemotePath:reason==='wrong-path'?'/archive':'/archive/_conflicts/keep',
+      sessionId:session.id,sessionGeneration:session.generation,
+      ...(reason==='abandoned'?{userDisposition:'abandoned'}:{})});
+    const result=await f.assessment(async(_,remote)=>{
+      assert.equal(remote,'/archive/_conflicts/keep/v.mp4');
+      if(reason==='stale') f.control.epoch++;
+      return reason==='mismatch'?{status:'mismatch'}:reason==='unknown'?{status:'unknown'}:{status:'missing',parentStatus:'unknown'};
+    }).assess(job.id,{force:true,allowAutomatic:true});
+    assert.equal(result.assessment?.candidateReview,undefined);
+    if (['wrong-path','abandoned'].includes(reason)) assert.equal(f.control.inspections,0);
+    if (reason==='stale') assert.equal(result.changed,false);
+    assert.equal(f.control.dispatches,0);
+    assert.equal(f.jobs.findById(job.id)?.status,'manual_wait');
+  } finally {await f.close();}
+});
+for (const candidate of [false,true]) {
+  for (const [status,category,cause] of [[401,'permission','login'],[403,'permission','permission'],
+    [405,'unsupported','unsupported'],[504,'transient','network']] as const) {
+    test('quota followed by '+status+' selects current inspection actions, candidate='+candidate,async()=>{
+      const f=await fixture();
+      try {
+        f.writeManifest();
+        const session=f.transfer('inspect',true);
+        const job=f.enqueue('inspect',{sessionId:session.id,sessionGeneration:session.generation,
+          failureCause:'quota',remoteErrorCode:'UserDayFlowOverLimited',failureStorage:storageIdentity(testConfig()),
+          ...(candidate?{conflictCandidateOnly:true,conflictCandidateId:'keep',conflictCandidateRemotePath:'/archive/_conflicts/keep'}:{})});
+        const result=await f.assessment(async()=>({status:'unknown',failure:{category,status}})).assess(job.id,{force:true,allowAutomatic:true});
+        const current=f.jobs.findById(job.id)!;
+        const assessment=parseRecoveryAssessment(current.payload);
+        assert.equal(assessment?.inspectionStatus,status);
+        assert.equal(result.assessment?.candidateReview,undefined);
+        const issue=diagnosedUpload(current,{id:'upload.'+job.id,kind:assessment!.kind,severity:'warning',title:'',summary:'',
+          occurredAt:1,protectedFacts:[],disposition:'action_required',availableActions:[recoveryActions.recheck()],
+          remoteErrorCode:'UserDayFlowOverLimited',safeDiagnostic:'{}'},storageIdentity(testConfig()));
+        assert.equal(issue.cause,cause);
+        assert.equal(issue.remoteErrorCode,undefined);
+        assert.match(issue.summary,/上次上传/);
+        assert.equal(issue.recommendedAction?.id,status===504?'recheck':'open_settings');
+        assert.ok(!issue.availableActions.some(a=>a.id==='resume_missing'||a.id==='create_candidate'));
+        assert.equal(f.control.dispatches,0);
+      } finally {await f.close();}
+    });
+  }
+}

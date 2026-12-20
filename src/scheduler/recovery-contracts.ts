@@ -65,9 +65,12 @@ export interface RecoveryAssessment {
   firstObservedAt?: number;
   lastObservedAt?: number;
   consecutiveObservations?: number;
+  candidateReview?: string;
+  unprovenPages?: number;
   candidateSafe?: boolean;
   candidateEligible?: boolean;
   failureCategory?: RemoteFailureCategory;
+  inspectionStatus?: number;
   operation?: "inspect" | "put";
   requestedEncoding?: BBDownEncoding;
   actualEncodings?: string[];

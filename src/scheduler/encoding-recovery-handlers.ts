@@ -7,6 +7,8 @@ import { computeTaskRetryDelayMs } from '../queue.js';
 import { sanitizeUploadText, REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE, type UploadFailureInfo, type UploadCircuitBreaker } from '../upload-health.js';
 import { logManager } from '../logger.js';
 import { inspectLocalArchiveDirectory } from './local-archive-evidence.js';
+import { deferQuotaUpload } from './quota-upload.js';
+import { isDailyUploadQuota } from './retry-policy.js';
 import { readTaskFailure } from './task-failure.js';
 import type { RecoveryAssessment } from './recovery-contracts.js';
 interface Dependencies {
@@ -15,6 +17,7 @@ interface Dependencies {
   jobStore: Pick<JobRepository, 'findById' | 'finishEncodingRetry' | 'complete' | 'cancelEncodingRetryChildren' | 'defer' | 'retry'>;
   leaseOwner: string;
   now(): number;
+  random(): number;
   cleanup(bvid: string, directory: string): unknown;
   uploadHealth(): ReturnType<UploadCircuitBreaker['getSnapshot']>;
   handleDownloadApiFailure(task: DownloadTask, error: unknown): number | undefined;
@@ -228,7 +231,11 @@ export function createEncodingRecoveryHandlers(deps: Dependencies) {
       return;
     }
     const failure = deps.recordUploadFailure(task, rawError);
-    const job = task.persistentJob;
+    if (!error.uploadSessionStale && isDailyUploadQuota(failure.remoteErrorCode)) {
+      deferQuotaUpload(deps, task, failure);
+      deps.dispatchPersistentJobs();
+      return;
+    }
     const deterministic = failure.category === "deterministic" || failure.code === REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE;
     if (!deterministic && !error?.uploadSessionStale) {
       const uploadHealth = deps.uploadHealth();

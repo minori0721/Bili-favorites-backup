@@ -114,6 +114,15 @@ export function createPersistentJobDispatcher(deps: PersistentJobDispatcherDepen
           }
           continue;
         }
+        if (job.payload.quotaReviewOnly === true) {
+          // A manual PUT grant was consumed. A timer may request a read, never a second PUT.
+          deps.jobs.parkManualRecovery(job.id,deps.leaseOwner,'限额等待已结束，先复核上次续传结果',{
+            awaitingManualRecovery:true,quotaReviewOnly:undefined,dailyQuotaRetryAt:undefined,
+            recoveryAssessment:undefined,recoveryEvidenceChecked:false,quotaReviewDue:true,
+            resumeOnly:true,allowReupload:false,reuploadAuthorizedFiles:[],
+          });
+          continue;
+        }
         let item: RecoveryUploadItem;
         try {
           item = parseRecoveryUploadItem({

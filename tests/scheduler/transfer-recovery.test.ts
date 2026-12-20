@@ -1,3 +1,4 @@
+import { storageIdentity } from '../../src/failure-diagnosis.js';
 import { memoryUsers } from '../fixtures/memory-users.js';
 import { required } from '../contract-values.js';
 import { heldQueues } from '../fixtures/held-queues.js';
@@ -735,4 +736,61 @@ test("unknown WebDAV failures offer candidates only when the failure is path-spe
     permissionFailure.manager.close();
     await removeTestDir(permissionFailure.runtime);
   }
+});
+
+test('automatic legacy review replaces stale candidate eligibility and rejects both old write shortcuts',async()=>{
+  const f=await createStructuredRecoveryFixture('candidate-old-lease',{status:'verified'});
+  const {jobs,job,scheduler,manager,runtime}=f;
+  try {
+    const dir='/target/_conflicts/upload-'+job.id;
+    const reads:string[]=[];
+    f.remote.inspect=async(_,name)=>{reads.push(name);return {status:'verified'};};
+    jobs.updatePayload(job.id,{...job.payload,conflictCandidateOnly:true,conflictCandidateId:'upload-'+job.id,
+      conflictCandidateRemotePath:dir,userDisposition:'automatic_candidate',lifecycleState:'conflict_candidate',
+      remoteErrorCode:'UserDayFlowOverLimited',recoveryEvidenceChecked:true,
+      recoveryAssessment:{kind:'partial_remote_state',candidateEligible:true,checkedAt:Date.now(),summary:'stale',fileName:'outdated.mp4'}});
+    const id='upload.'+job.id;
+    const issue=()=>required(scheduler.getRecoveryIssueSnapshot().issues.find(i=>i.id===id));
+    assert.equal(issue().fileName,undefined);
+    assert.match(issue().title,/流量/);
+    assert.equal(issue().availableActions.some(a=>a.id==='create_candidate'),false);
+    assert.equal((await scheduler.resolveRecoveryIssue(id,'create_candidate')).ok,false);
+    assert.equal((await scheduler.recoverUploadJob(job.id,true)).ok,false);
+    assert.equal(reads.length,0);
+    await scheduler.runRecoveryAutomationNow();
+    assert.deepEqual(reads,[dir+'/video.mp4']);
+    assert.equal(jobs.findById(job.id)?.payload.quotaReviewed,true);
+    assert.equal(jobs.findById(job.id)?.status,'manual_wait');
+    assert.equal(issue().recommendedAction?.id,'recheck','no manifest must not be authorized');
+    await scheduler.runRecoveryAutomationNow();
+    assert.equal(reads.length,1);
+    await scheduler.resolveRecoveryIssue(id,'recheck');
+    assert.deepEqual(reads,[dir+'/video.mp4',dir+'/video.mp4']);
+    assert.equal(jobs.findById(job.id)?.payload.conflictCandidateOnly,true);
+  } finally {scheduler.stop();manager.close();await removeTestDir(runtime);}
+});
+test('early quota wake after a spent grant dispatches a read-only review, never another upload',async()=>{
+  const {jobs,job,scheduler,manager,runtime,remote}=await createStructuredRecoveryFixture('quota-read-only',{status:'missing',parentStatus:'visible'});
+  try {
+    let reads=0;
+    remote.inspect=async()=>{reads++;return {status:'missing',parentStatus:'visible'};};
+    const at=Date.now()+3600000;
+    assert.ok(jobs.wakeManualJob(job.id,{awaitingManualRecovery:false}));
+    assert.ok(jobs.claimByDedupeKey(job.dedupeKey,'worker'));
+    assert.ok(jobs.defer(job.id,'worker','quota',at,{...job.payload,awaitingManualRecovery:false,
+      dailyQuotaRetryAt:at,quotaReviewOnly:true,failureStorage:storageIdentity(testConfig()),
+      remoteErrorCode:'UserDayFlowOverLimited',failureCause:'quota'}));
+    const issue=required(scheduler.getRecoveryIssueSnapshot().backgroundRecoveries.find(i=>i.id==='upload.'+job.id));
+    assert.equal(issue.recommendedAction?.label,'提前复核');
+    const result=await scheduler.resolveRecoveryIssue(issue.id,'quota_retry',{targets:[{id:issue.id,revision:issue.revision}]});
+    assert.ok(result.ok);
+    const parked=required(jobs.findById(job.id));
+    assert.equal(parked.status,'manual_wait');
+    assert.equal(parked.payload.quotaReviewDue,true);
+    assert.equal(parked.payload.allowReupload,false);
+    assert.deepEqual(parked.payload.reuploadAuthorizedFiles,[]);
+    await scheduler.runRecoveryAutomationNow();
+    assert.equal(reads,1);
+    assert.equal(jobs.findById(job.id)?.status,'manual_wait');
+  } finally {scheduler.stop();manager.close();await removeTestDir(runtime);}
 });

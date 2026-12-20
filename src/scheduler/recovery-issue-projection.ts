@@ -1,4 +1,4 @@
-import { knownCode, readCause, diagnose } from '../failure-diagnosis.js';
+import { knownCode, readCause, diagnose, inspectionCause, needsUploadRepair, causeLabel, causeAdvice } from '../failure-diagnosis.js';
 import { diagnosedUpload, quotaIssue } from './diagnosed-recovery.js';
 import path from 'node:path';
 import type { PersistentJobRecord } from '../database.js';
@@ -10,7 +10,7 @@ import type { EncodingRetryContext, QualityUpgradeTarget } from '../tasks.js';
 import { parseEncodingRetryContext } from './recovery-context.js';
 import { parseRecoveryIssuePayload } from './recovery-issue-payload.js';
 import {
-  planRecoveryActions,
+  actions as recoveryActions, planRecoveryActions,
   recoveryIssueDisposition,
   downloadRecoveryDisposition,
   recoveryIssueSeverity,
@@ -116,7 +116,7 @@ function buildUploadRecoveryIssue(
   const retry = parseEncodingRetryContext(payload.encodingRetry);
   const retryBusy = Boolean(payload.encodingRetry && ['running', 'uploading', 'verifying'].includes(String(payload.encodingRetry.state || '')));
   const kind = (assessment?.kind || (payload.conflictRelativePath ? 'remote_size_conflict' : 'manual_review')) as RecoveryIssueKind;
-  const candidateEligible = typeof assessment?.candidateEligible === 'boolean'
+  const candidateEligible = job.payload.conflictCandidateOnly ? false : typeof assessment?.candidateEligible === 'boolean'
     ? assessment.candidateEligible
     : payload.recoveryProjection === true
       ? false
@@ -152,8 +152,11 @@ function buildUploadRecoveryIssue(
     '没有把未确认文件标记为归档成功',
     assessment?.localStatus === 'available' ? '本地文件仍保留' : '其他已验证归档不受影响',
   ];
+  const inspection = assessment && inspectionCause(assessment,Boolean(job.payload.conflictCandidateOnly && !job.payload.conflictCandidate));
   const diagnostic = {
-    cause: readCause(job.payload.failureCause) || diagnose({kind,remoteErrorCode}),
+    cause: inspection || readCause(job.payload.failureCause) || diagnose({kind,remoteErrorCode}),
+    inspectionStatus:assessment?.inspectionStatus,
+    previousUploadCause:inspection ? readCause(job.payload.failureCause) : undefined,
     stage: job.payload.failureStage === 'candidate' ? 'candidate' : job.kind,
     status: typeof job.payload.failureStatus === 'number' ? job.payload.failureStatus : undefined,
     issue: kind,
@@ -356,9 +359,13 @@ export function createRecoveryIssueProjection(deps: RecoveryIssueProjectionDepen
         qualityQualityEligible: qualityEligibility.eligible,
         qualityChoices: qualityRetryChoices(payload.qualityProfile?.quality),
       });
+      const cause = job.kind === 'quality_upload' ? readCause(job.payload.failureCause) : undefined;
+      const blocked = cause && needsUploadRepair(cause);
+      if (blocked && !['size','disk','local_permission','flow'].includes(cause)) actions.unshift(recoveryActions.openSettings());
       issues.push({
-        id: `quality.${job.id}`, kind: 'quality_failed', severity: 'warning', title: '画质重调已暂停',
-        summary: sanitizeUploadText(job.lastError || payload.error || '画质重调任务失败。', 300),
+        id: `quality.${job.id}`, kind: 'quality_failed', severity: 'warning', cause,
+        title: blocked ? '画质升级上传暂停 · '+causeLabel(cause) : '画质重调已暂停',
+        summary: blocked ? causeAdvice(cause) : sanitizeUploadText(job.lastError || payload.error || '画质重调任务失败。', 300),
         protectedFacts: ['失败流程不会自动删除正式旧路径', '失败任务不会进入普通播放来源', '重试会重新校验当前阶段'],
         recommendedAction: actions[0], availableActions: actions,
         bvid: job.bvid || payload.bvid, videoTitle: payload.videoTitle || storedMeta?.title || undefined,

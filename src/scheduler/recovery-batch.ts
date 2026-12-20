@@ -1,3 +1,4 @@
+import { inspectCandidate } from './candidate-review.js';
 import path from 'node:path';
 import { isRecord } from '../shared/api/value.js';
 import { storageIdentity } from '../failure-diagnosis.js';
@@ -40,6 +41,21 @@ async function resumeMissing(deps: Dependencies, job: PersistentJobRecord) {
 
 async function inspectAndResume(deps: Dependencies, job: PersistentJobRecord) {
   const p = job.payload;
+  if (p.conflictCandidateOnly && !p.conflictCandidate && p.awaitingManualRecovery && deps.eligible(job)
+    && ['failed','manual_wait'].includes(job.status) && isRecord(p.recoveryAssessment)) {
+    const config = deps.config();
+    const current = () => deps.current() && storageIdentity(deps.config()) === storageIdentity(config)
+      && JSON.stringify(deps.jobs.findById(job.id)) === JSON.stringify(job);
+    const {assessment,progress} = await inspectCandidate(job,deps.sessions,config,deps.inspect,Date.now(),current);
+    if (!progress || !current() || !deps.eligible(job) || assessment.candidateReview !== p.recoveryAssessment.candidateReview) return false;
+    const session = deps.sessions.get(String(p.sessionId));
+    if (!session || session.generation !== p.sessionGeneration || ['completed','superseded'].includes(session.phase)
+      || !unchangedUploadSnapshot(session,deps.sessions.listFiles(session.id,session.generation))) return false;
+    return !!deps.jobs.wakeManualJob(job.id,{candidateProgress:progress, quotaReviewDue:undefined, awaitingManualRecovery:false,
+      failureStorage:storageIdentity(config), resumeOnly:false,allowReupload:false,reuploadAuthorizedFiles:[],
+      recoveryAssessment:undefined,recoveryEvidenceChecked:false,verifiedPages:progress.files.length,
+      lifecycleState:'conflict_candidate'});
+  }
   if (job.kind !== 'upload' || !p.awaitingManualRecovery || !['failed','manual_wait'].includes(job.status)
     || p.conflictCandidateOnly || p.conflictCandidate || p.historyOnly || p.encodingRetry || p.legacyConflictSideEffectsStarted
     || p.userDisposition === 'abandoned' || p.lifecycleState === 'abandoned' || !deps.eligible(job)) return false;
@@ -67,7 +83,7 @@ async function inspectAndResume(deps: Dependencies, job: PersistentJobRecord) {
     || deps.sessions.get(session.id)?.phase !== session.phase
     || JSON.stringify(deps.sessions.listFiles(session.id,session.generation)) !== JSON.stringify(files)
     || !unchangedUploadSnapshot(session,files)) return false;
-  return !!deps.jobs.wakeManualJob(job.id,{awaitingManualRecovery:false, exhaustedNormalUpload:undefined,
+  return !!deps.jobs.wakeManualJob(job.id,{awaitingManualRecovery:false, quotaReviewDue:undefined, exhaustedNormalUpload:undefined,
     recoveryAssessment:undefined, resumeOnly:true, allowReupload:false, reuploadAuthorizedFiles:missing});
 }
 
@@ -95,7 +111,8 @@ export async function runRecoveryBatch(deps:Dependencies, anchor:string, action:
   for (const [id,job] of selected) {
     if (!deps.current()) break;
     if (deps.locks.has(id) || JSON.stringify(job) !== JSON.stringify(deps.jobs.findById(id))) continue;
-    if (job.payload.failureStorage !== storageIdentity(deps.config())) continue;
+    if (!(action === 'resume_missing' && job.payload.conflictCandidateOnly && !job.payload.failureStorage)
+      && job.payload.failureStorage !== storageIdentity(deps.config())) continue;
     if (action === 'recheck') {
       const result = await deps.recheck(id);
       if (isRecord(result) && result.changed === true) processed++;
@@ -106,6 +123,9 @@ export async function runRecoveryBatch(deps:Dependencies, anchor:string, action:
       const changed = action === 'quota_later' ? deps.jobs.delayQuotaUpload(id,job.notBefore,job.notBefore+3600000)
         : action === 'quota_retry' ? deps.jobs.wakeQuotaUpload(id,job.notBefore) : await resumeMissing(deps,job);
       if (changed) processed++;
+      else if (action === 'resume_missing' && selected.size === 1 && job.payload.conflictCandidateOnly) {
+        return {...invalid,message:'候选文件或任务状态已变化，请重新检查候选目录'};
+      }
     } finally { deps.locks.delete(id); }
   }
   if (processed && deps.current() && (action === 'resume_missing' || action === 'quota_retry')) deps.dispatch();

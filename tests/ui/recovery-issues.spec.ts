@@ -439,3 +439,35 @@ test('same cause actions send only selected revisions and automatic waits stay s
   await page.getByRole('button',{name:'确认执行'}).click();
   expect((await request).postDataJSON()).toEqual({targets:[{id:'upload.1',revision:'rev1'},{id:'upload.2',revision:'rev2'}]});
 });
+
+test('candidate resume shows real progress and requires confirmation of legacy files',async({page,browserProblems})=>{
+  void browserProblems;
+  await openRecoveryCenter(page,'storage',{queueBoardMode:'candidate_resume'});
+  await (await revealControl(page,page.locator('.recovery-issue-row'))).click();
+  const details=page.locator('#recoveryIssuesDetail');
+  await expect(details).toContainText('12 / 16 个分 P');
+  await expect(details).toContainText('P13.mp4');
+  await expect(details).not.toContainText('生成隔离候选');
+  const calls:string[]=[];
+  page.on('request',r=>{if(r.url().includes('/actions/')) calls.push(r.url());});
+  await (await revealControl(page,page.getByRole('button',{name:'继续现有候选'}))).click();
+  await expect(page.locator('#confirmActionDetail')).toBeVisible();
+  await expect(page.locator('#confirmActionDetail')).toContainText('将沿用候选目录中缺少回执');
+  expect(calls).toEqual([]);
+  const req=page.waitForRequest(r=>r.url().endsWith('/actions/resume_missing'));
+  await page.getByRole('button',{name:'确认执行'}).click();
+  expect((await req).postDataJSON()).toEqual({targets:[{id:'upload.test-recovery',revision:'legacy12'}]});
+  expect(calls).toHaveLength(1);
+});
+test('permission denial after quota shows current cause and no upload shortcuts',async({page,browserProblems})=>{
+  void browserProblems;
+  await openRecoveryCenter(page,'storage',{queueBoardMode:'candidate_denied'});
+  const row=page.locator('.recovery-issue-row');
+  await expect(row).toContainText('无法访问目标目录');
+  await (await revealControl(page,row)).click();
+  const detail=page.locator('#recoveryIssuesDetail');
+  await expect(detail).toContainText('读取候选目录被拒绝');
+  await expect(detail).toContainText('上次上传');
+  await expect(detail.getByRole('button',{name:'检查存储配置'})).toBeVisible();
+  await expect(detail.getByRole('button',{name:/续传|继续现有|生成隔离/})).toHaveCount(0);
+});

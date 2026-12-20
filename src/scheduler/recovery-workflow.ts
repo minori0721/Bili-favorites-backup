@@ -37,7 +37,7 @@ import {
   parseRecoveryAssessment,
   verifiedFilesFromRecovery as verifiedFilesFromRecoveryRule,
 } from './recovery-projection.js';
-import { storageIdentity } from '../failure-diagnosis.js';
+import { storageIdentity, inspectionCause, readCause, needsUploadRepair } from '../failure-diagnosis.js';
 import { runRecoveryBatch } from './recovery-batch.js';
 import type { RecoveryActionOptions } from './recovery-action-contracts.js';
 import { createRecoveryWork } from './recovery-work.js';
@@ -133,12 +133,16 @@ export function createRecoveryWorkflow(deps: RecoveryWorkflowDependencies) {
     if (!current || !current.payload.awaitingManualRecovery) return false;
     const persistedAssessment: RecoveryAssessment = {
       ...assessment,
-      candidateEligible: inspectConflictCandidateEligibility(current, assessment).eligible,
+      candidateEligible: !current.payload.conflictCandidateOnly && inspectConflictCandidateEligibility(current, assessment).eligible,
     };
+    const legacyQuota = !current.payload.failureStorage && !current.payload.quotaReviewed
+      && ['UserDayFlowOverLimited','DailyFlowLimitExceeded'].includes(String(current.payload.remoteErrorCode));
     const previous = recoveryAssessment(current.payload);
-    if (current.payload.recoveryEvidenceChecked === true && previous && JSON.stringify(previous) === JSON.stringify(persistedAssessment)) return true;
+    if (!legacyQuota && current.payload.recoveryEvidenceChecked === true && previous && JSON.stringify(previous) === JSON.stringify(persistedAssessment)) return true;
     return deps.jobStore.updatePayload(jobId, {
       ...current.payload,
+      ...(legacyQuota ? {quotaReviewed:true,quotaReviewDue:true,
+        failureStorage:storageIdentity(deps.configStore.get()),failureCause:'quota'} : {}),
       recoveryAssessment: persistedAssessment,
       recoveryEvidenceChecked: true,
     });
@@ -398,6 +402,15 @@ export function createRecoveryWorkflow(deps: RecoveryWorkflowDependencies) {
       }
       deps.dispatchPersistentJobs();
       return { ok: true as const, job: { id: jobId }, idempotent: false as const, resolved: 'quota_retry' };
+    }
+    const job = deps.jobStore.findById(jobId);
+    const review = job && recoveryAssessment(job.payload);
+    if (allowReupload && job && (job.payload.quotaReviewDue || needsUploadRepair(readCause(job.payload.failureCause) || 'unknown')
+      || (review && inspectionCause(review)))) {
+      return {ok:false as const,status:409,message:'请在处理中心确认当前故障并复核文件'};
+    }
+    if (job?.payload.conflictCandidateOnly) {
+      return {ok:false as const,status:409,message:'请在待处理中复核并继续现有候选'};
     }
     return createUploadResumeService({
       jobStore: deps.jobStore, transferSessions: deps.transferSessions, recoveryWork: work,

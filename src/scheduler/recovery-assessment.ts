@@ -1,4 +1,5 @@
-import { causeLabel, readCause } from '../failure-diagnosis.js';
+import { causeLabel, readCause, storageIdentity, needsUploadRepair } from '../failure-diagnosis.js';
+import { inspectCandidate } from './candidate-review.js';
 import path from 'node:path';
 import type { PersistentJobRecord } from '../database.js';
 import type { JobRepository } from '../repositories/jobs.js';
@@ -9,7 +10,7 @@ import type { inspectRemoteFileSize } from '../uploader.js';
 import { classifyRemoteFailure, type RemoteFailureCategory, type RemoteFailureInfo } from '../remote-file-resolver.js';
 import { sanitizeUploadText } from '../upload-health.js';
 import { recordRemoteVisibilityObservation } from '../recovery-policy.js';
-import { AUTOMATIC_RECOVERY_REDOWNLOAD_LIMIT } from './retry-policy.js';
+import { AUTOMATIC_RECOVERY_REDOWNLOAD_LIMIT, isDailyUploadQuota } from './retry-policy.js';
 import { RECOVERY_AUTOMATION_INTERVAL_MS } from './recovery-automation.js';
 import { readTaskFailure } from './task-failure.js';
 import type { RecoveryAssessment } from './recovery-contracts.js';
@@ -89,7 +90,7 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
       nextCheckAt: failure.category === "transient" ? deps.now() + RECOVERY_AUTOMATION_INTERVAL_MS : undefined,
       localStatus,
       remoteStatus: statusByCategory[failure.category],
-      failureCategory: failure.category,
+      failureCategory: failure.category, inspectionStatus: failure.status,
       operation: "inspect",
       summary,
     };
@@ -106,7 +107,9 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
     deps.recoveryJobLocks.add(jobId);
     const epoch = deps.generation();
     let job: PersistentJobRecord | null = null;
-    const active = () => deps.canRun() && epoch === deps.generation();
+    const storage = storageIdentity(deps.configStore.get());
+    const active = () => deps.canRun() && epoch === deps.generation()
+      && storageIdentity(deps.configStore.get()) === storage;
     const current = () => {
       const live = deps.jobStore.findById(jobId);
       return active() && job && live && live.status === job.status && live.attempts === job.attempts
@@ -132,7 +135,10 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
       if (retryState && ["running", "uploading", "verifying"].includes(String(retryState.state || ""))) {
         return { changed: false, busy: true };
       }
-      if (!options.force && previous) {
+      const legacyQuota = !job.payload.failureStorage && !job.payload.quotaReviewed
+        && isDailyUploadQuota(String(job.payload.remoteErrorCode)) && !job.payload.conflictCandidate && !job.payload.encodingRetry;
+      if (!options.userInitiatedDownload && (legacyQuota || job.payload.quotaReviewDue || needsUploadRepair(readCause(job.payload.failureCause) || 'unknown'))) options = {...options, allowAutomatic:false};
+      if (!options.force && previous && !legacyQuota && !(job.payload.conflictCandidateOnly && !job.payload.conflictCandidate && previous.kind === 'partial_remote_state')) {
         if (previous.nextCheckAt ? previous.nextCheckAt > deps.now()
           : (previous.kind !== 'manual_review' || job.payload.recoveryEvidenceChecked === true)) return { changed: false };
       }
@@ -143,6 +149,18 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
           summary: '旧式冲突归档已经移动或复制过远端文件，需要人工核对；系统不会继续覆盖、回移或删除。',
         };
         return { changed: update(assessment), assessment };
+      }
+      if (job.payload.conflictCandidateOnly && !job.payload.conflictCandidate && !job.payload.encodingRetry) {
+        const config = deps.configStore.get();
+        try {
+          const {assessment} = await inspectCandidate(job,deps.transferSessions,config,deps.remoteFileInspector,deps.now(),()=>!!current());
+          return {changed:update(assessment),assessment};
+        } catch (error) {
+          if (!current()) return {changed:false,stale:true};
+          if (error instanceof Error && 'code' in error && String(error.code).startsWith('SQLITE_')) throw error;
+          const assessment = buildRemoteRecoveryAssessment('unknown',error,'隔离候选');
+          return {changed:update({...assessment,kind:'manual_review'}),assessment};
+        }
       }
       const rebuilt = await deps.rebuildEvidence(job);
       if (rebuilt.kind === 'stale') return { changed: false, stale: true };
@@ -415,7 +433,11 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
 
       const unknownCount = results.filter((item) => item.status === "unknown").length;
       if (unknownCount > 0) {
-        const firstFailure = results.find((item) => item.status === "unknown" && item.failure)?.failure;
+        const unknown = results.filter(item => item.status === 'unknown');
+        const primary = unknown.find(item => item.failure?.category === 'permission')
+          ?? unknown.find(item => item.failure?.category === 'unsupported')
+          ?? unknown.find(item => item.failure) ?? unknown[0];
+        const firstFailure = primary.failure;
         const failureCategory = firstFailure?.category || "unknown";
         const kindByFailure: Partial<Record<RemoteFailureCategory, RecoveryAssessment["kind"]>> = {
           transient: "remote_connection",
@@ -434,11 +456,15 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
           nextCheckAt: failureCategory === "transient" ? deps.now() + RECOVERY_AUTOMATION_INTERVAL_MS : undefined,
           localStatus: local.status,
           remoteStatus: "unknown",
-          fileName: path.basename(results.find((item) => item.status === "unknown")?.file.name || ""),
+          fileName: path.basename(primary.file.name),
+          inspectionStatus:firstFailure?.status,
           candidateSafe,
           failureCategory,
           operation: "inspect",
-          summary: "暂时无法确认部分远端文件状态，系统没有重复上传、覆盖或删除；恢复检查会稍后重试。",
+          summary: failureCategory === 'transient' ? '暂时无法连接存储，稍后自动复核。'
+            : failureCategory === 'permission' ? '读取目录被拒绝，请检查登录状态和目录权限。'
+            : failureCategory === 'unsupported' ? '存储不支持当前复核方式，请检查接口和挂载配置。'
+            : '暂时无法确认部分远端文件状态，请检查存储后重新复核。',
         };
         if (!update(assessment)) return { changed: false, stale: true };
         return { changed: true, assessment };
@@ -513,7 +539,13 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
           && results.every((item) => item.status === "missing" && item.parentStatus === "visible");
         const uploadAttempts = Math.max(...local.files.map((file) => Number(file.attempts || 0)), 0);
         const cause = readCause(payload.failureCause);
-        if (cause && ['capacity','grant','permission','proxy','path','disk','name','length','flow'].includes(cause)
+        if ((legacyQuota || payload.quotaReviewDue) && parentVisible && local.status === 'available'
+          && local.files.every(f=>!f.putAcceptedAt && !['verified','awaiting_remote'].includes(f.status))) {
+          const assessment: RecoveryAssessment = {kind:'manual_review',checkedAt:deps.now(),localStatus:'available',
+            remoteStatus:'missing',summary:'上次上传触发了每日限额，远端文件仍缺失，请确认后续传。'};
+          return {changed:update(assessment),assessment};
+        }
+        if (cause && needsUploadRepair(cause) && cause !== 'size'
           && local.status === 'available' && parentVisible && local.files.every(file => !file.putAcceptedAt && file.status !== 'verified' && file.status !== 'awaiting_remote')) {
           // A readable directory cannot establish that writes are working again.
           const assessment: RecoveryAssessment = {

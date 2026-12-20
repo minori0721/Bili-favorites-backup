@@ -1,4 +1,4 @@
-import { readCause, causeLabel } from '../failure-diagnosis.js';
+import { readCause, causeLabel, inspectionCause } from '../failure-diagnosis.js';
 import { mapQueueBoardTask, type Task, type QueueBoardItem, type QueueBoardPhase, type QueueBoardAction } from '../queue.js';
 import { UploadVerificationTask } from '../tasks.js';
 import type { StateManager } from '../state.js';
@@ -54,7 +54,8 @@ export function createQueueBoardProjection(deps: { metadata: StateManager['getVi
     const assessment = payload.awaitingManualRecovery ? parseRecoveryAssessment(payload) : null;
     const retryBusy = Boolean(payload.encodingRetry && ["running", "uploading", "verifying"].includes(String(encodingRetry.state || "")));
     const download = record(payload.downloadRecovery);
-    const disposition = kind === 'download' && payload.awaitingManualRecovery
+    const candidatePending = payload.awaitingManualRecovery && payload.conflictCandidateOnly && !payload.conflictCandidate && !payload.encodingRetry;
+    const disposition = candidatePending ? 'action_required' : kind === 'download' && payload.awaitingManualRecovery
       ? downloadRecoveryDisposition(download.category) : assessment ? recoveryIssueDisposition(assessment.kind) : undefined;
     const automaticDownload = kind === 'download' && disposition === 'background';
     const isVerification = kind === "verify_upload";
@@ -82,10 +83,11 @@ export function createQueueBoardProjection(deps: { metadata: StateManager['getVi
         : payload.lifecycleState === "partial_upload"
           ? `部分分P已完成 · ${Number(payload.verifiedPages || 0)}/${Number(payload.totalPages || 0)}`
           : undefined;
-    const cause = payload.awaitingManualRecovery && !isDownload && kind === 'upload' && !retryBusy
+    const cause = payload.awaitingManualRecovery && !isDownload && ['upload','quality_upload'].includes(kind) && !retryBusy
       && ['manual_review','remote_write_rejected','partial_remote_state','remote_unknown','remote_permission','remote_unsupported','remote_connection'].includes(recoveryKind)
-      ? readCause(payload.failureCause) : undefined;
-    const detail = cause ? causeLabel(cause) : quotaWait ? job.lastError || '等待网盘额度恢复'
+      ? (assessment && inspectionCause(assessment,Boolean(candidatePending))) || readCause(payload.failureCause) : undefined;
+    const detail = candidatePending ? (assessment?.kind === 'manual_review' ? assessment.summary : '隔离候选上传未完成，请检查候选目录')
+      : cause ? causeLabel(cause) : quotaWait ? job.lastError || '等待网盘额度恢复'
       : automaticDownload ? '下载暂时失败，将按计划自动继续'
       : payload.awaitingManualRecovery
       ? uploadRecoverySummary(
@@ -108,7 +110,7 @@ export function createQueueBoardProjection(deps: { metadata: StateManager['getVi
       : job.status === "retry_wait" && Number(job.notBefore) > 0
         ? Number(job.notBefore)
         : undefined;
-    const recoveryActions = payload.awaitingManualRecovery
+    const recoveryActions = payload.awaitingManualRecovery && !candidatePending
       && !payload.historyOnly
       && !retryBusy
       && ["remote_size_limit", "remote_write_rejected", "encoding_retry_failed"].includes(String(assessment?.kind || ""))
@@ -143,8 +145,8 @@ export function createQueueBoardProjection(deps: { metadata: StateManager['getVi
       awaitingManualRecovery: Boolean(payload.awaitingManualRecovery),
       recoveryJobId: quotaWait || payload.awaitingManualRecovery ? String(job.id) : undefined,
       recoveryDisposition: disposition,
-      recoveryIssueId: payload.awaitingManualRecovery ? `${isDownload ? (kind === "quality_download" ? "quality" : "download") : kind.startsWith("quality_") ? "quality" : "upload"}.${job.id}` : undefined,
-      recoveryKind: cause ? 'diagnosed_upload' : payload.awaitingManualRecovery ? recoveryKind : undefined,
+      recoveryIssueId: payload.awaitingManualRecovery || (quotaWait && payload.quotaReviewOnly) ? `${isDownload ? (kind === "quality_download" ? "quality" : "download") : kind.startsWith("quality_") ? "quality" : "upload"}.${job.id}` : undefined,
+      recoveryKind: candidatePending || cause || (quotaWait && payload.quotaReviewOnly) ? 'diagnosed_upload' : payload.awaitingManualRecovery ? recoveryKind : undefined,
       recoveryActions,
       lifecycleState: quotaWait ? 'daily_quota_wait' : payload.lifecycleState ? String(payload.lifecycleState) : undefined,
       verifiedPages: Number.isInteger(Number(payload.verifiedPages)) ? Number(payload.verifiedPages) : undefined,
