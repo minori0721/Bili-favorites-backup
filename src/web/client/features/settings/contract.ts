@@ -37,6 +37,7 @@ export function parseSettings(value: unknown) {
         pollIntervalMinutes: number('pollIntervalMinutes'),
         perVideoDelaySeconds: number('perVideoDelaySeconds'),
         uploadLayout: text('uploadLayout'),
+        uploadTransport: text('uploadTransport') || 'webdav',
         alistUrl: text('alistUrl'),
         alistBrowserUrl: text('alistBrowserUrl'),
         alistUsername: text('alistUsername'),

@@ -59,7 +59,7 @@ test('full scan selects only the full-scan capability', async () => {
 
 test('risk response applies bounded cooldown and releases the active-user owner', async () => {
   const f = fixture(); f.dependencies.scan.hot = async () => { throw new BiliRiskOrLoginError('risk'); };
-  await createSyncWorkflow(f.dependencies).run(false, false);
+  assert.deepEqual(await createSyncWorkflow(f.dependencies).run(false, false), { completed: 0, failed: 1, skipped: 1 });
   assert.deepEqual(f.calls, ['enter:u', 'cooldown:1800000', 'leave:u']);
 });
 
@@ -85,7 +85,7 @@ test('network failure logs the actual page once and continues without account co
     }
     return 3;
   };
-  await createSyncWorkflow(f.dependencies).run(false, false);
+  assert.deepEqual(await createSyncWorkflow(f.dependencies).run(false, false), { completed: 1, failed: 1, skipped: 0 });
   assert.deepEqual(f.calls, ['enter:u', 'hot:1', 'sleep:2000', 'hot:2', 'history:2:3', 'sleep:2000', 'leave:u']);
   assert.equal(messages.length, 1);
   assert.match(messages[0], /user_id="u" media_id=1 phase=hot page=4 category=network code=ECONNRESET/);
@@ -126,6 +126,10 @@ test('production sync-runtime wiring reads failure position from its owned progr
     throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
   };
   await runtime.run(false);
+  assert.match(runtime.getLastError(), /2 个失败/);
+  f.dependencies.scan.hot = async () => null;
+  await runtime.run(false);
+  assert.equal(runtime.getLastError(), '');
   assert.equal(messages.length, 2);
   assert.match(messages[0], /media_id=1 phase=hot page=4/);
   assert.match(messages[1], /media_id=2 phase=hot page=8/);

@@ -293,6 +293,13 @@ function getSettingsSection() {
         <div><label for="alistUsername">远端账号（WebDAV 用户名）</label><input id="alistUsername" type="text" placeholder="例如: admin" autocomplete="off" /></div>
         <div><label for="alistPassword">远端密码（WebDAV 密码）</label><input id="alistPassword" type="password" placeholder="密码" autocomplete="new-password" /></div>
         <div class="field-full"><label for="alistDest">目标存储路径</label><input id="alistDest" type="text" placeholder="例如: /阿里云盘/bili-backup/videos" aria-describedby="alistDestHint" /><p class="muted field-hint" id="alistDestHint">已有归档时请使用“迁移归档路径”，系统会复核路径与存储身份、复制并确认新目录，旧目录不会自动删除。</p></div>
+        <div class="field-full"><label for="uploadTransport">上传方式</label>
+          <select id="uploadTransport" aria-describedby="uploadTransportHint">
+            <option value="webdav">WebDAV（默认）</option>
+            <option value="openlist">OpenList 原生 API（同步上传）</option>
+          </select>
+          <p class="muted field-hint" id="uploadTransportHint">原生 API 可提供更详细的错误信息，需使用能登录 OpenList 的账号。目录检查和文件校验仍使用 WebDAV。请避免其他应用同时写入同名文件。</p>
+        </div>
         <div class="field-full storage-check-row">
           <button id="storageCheckBtn" class="ghost" type="button" aria-describedby="storageCheckHint storageCheckStatus">只读检查存储连接</button>
           <p class="muted field-hint" id="storageCheckHint">只检查 WebDAV 地址、认证和归档目录读取；不会上传、创建、移动或删除文件，也不代表写入能力已验证。</p>

@@ -25,6 +25,7 @@ import {
 } from "../src/download-session.js";
 import {
   detectAria2TrackRecoveryIssue,
+  createDownloadDiagnostics,
   downloadWithBBDown,
   runWindowsTaskkill,
   sanitizeDownloadDiagnosticText,
@@ -38,6 +39,37 @@ function readDownloadSession(downloadDir: string) {
   const result = readDownloadSessionResult(downloadDir);
   return result.kind === "valid" ? result.manifest : null;
 }
+
+test('bounded output keeps early failures, correct aria2 part and interactive priority', () => {
+  const log = createDownloadDiagnostics();
+  log.record('stdout', '开始下载P2音频...');
+  log.record('stdout', '下载: 416 MB/800 MB (52%) - 1 MB/s');
+  assert.equal(log.issue(), null);
+  log.record('stderr', 'HTTP 416 Range Not Satisfiable');
+  log.record('stdout', '解析此分P失败');
+  log.record('stdout', '开始下载P3视频...');
+  for (let i = 0; i < 21600; i++) log.record('stdout', `下载: ${i} MB/21600 MB (50%) - 1 MB/s`);
+  assert.ok(log.tail('stdout').length <= 65536);
+  assert.ok(!log.tail('stdout').includes('解析此分P失败'));
+  assert.equal(log.failure()?.category, 'transient');
+  assert.deepEqual(log.issue(), { pageIndex: 2, track: 'audio', reason: 'range' });
+  log.record('stderr', 'BFB_SIGNAL:INTERACTIVE_AUTH');
+  assert.match(log.failure()!.line, /账号权限/);
+  log.record('stderr', 'File name too long');
+  log.record('stderr', 'x'.repeat(200000));
+  assert.ok(log.tail('stderr').length <= 65536);
+  assert.match(log.detail(), /^HTTP 416/);
+  assert.match(log.filenameError()!, /too long/);
+});
+
+test('the first stdout failure retains precedence over stderr even after truncation', () => {
+  const log = createDownloadDiagnostics();
+  log.record('stderr', '解析此分P失败');
+  log.record('stdout', '视频不存在');
+  log.record('stdout', 'x'.repeat(200000));
+  assert.equal(log.failure()?.category, 'source_unavailable');
+  assert.equal(log.issue(), null);
+});
 
 test('media disk-sync failure preserves the previous manifest and media; retry syncs before completing', async t => {
   configureFfprobe();

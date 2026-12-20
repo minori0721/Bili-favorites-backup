@@ -137,6 +137,8 @@
         "pending",
         "stopped",
         "samplingFailed",
+        "unchangedSince",
+        "activeTransfer",
         "minimumRate",
         "windowMs"
       ],
@@ -331,9 +333,10 @@
         "timer",
         "startup",
         "pending",
-        "epoch"
+        "epoch",
+        "deferred"
       ],
-      "stop": "stop cancels both timers and invalidates the batch epoch; a running remote read remains busy until it settles; download resumes use only the local persistent queue",
+      "stop": "stop clears deferred jobs, cancels both timers and invalidates the batch epoch; a running remote read remains busy until it settles; download resumes use only the local persistent queue",
       "lateCallback": "generation, lease identity and stopped state reject callbacks that no longer belong to the active runtime",
       "rebind": "storage-backed owners reset only while scheduling admission is closed and after active work has drained"
     },

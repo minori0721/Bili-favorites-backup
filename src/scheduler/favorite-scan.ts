@@ -1,13 +1,13 @@
 import { AccountOperationCancelled, type AccountIdentity, type BiliUser, type UserStore } from '../users.js';
 import type { StateManager, SourceAvailabilityReason } from '../state.js';
-import { BiliRiskOrLoginError, type listFavoriteItemsPage, type resolveSelfVisibleFavoriteItem } from '../bili.js';
+import { BiliResponseFormatError, BiliRiskOrLoginError, type listFavoriteItemsPage, type resolveSelfVisibleFavoriteItem } from '../bili.js';
 import type { queueCoverCache } from '../cover-cache.js';
 import { isAuthRefreshAttemptBlocked } from '../auth-refresh.js';
 import { safeErrorSummary } from '../diagnostics.js';
 import { logManager } from '../logger.js';
 import { availabilityJitter } from './retry-policy.js';
 interface ScanDependencies {
-    state: Pick<StateManager, 'runAtomic' | 'getRelationStatus' | 'updateFolderScan' | 'markMissingFavoritesInactive' | 'getFolderScan' | 'recordFavoriteItem' | 'recordCoverCache' | 'getSourceAvailability' | 'listRelationsForBvid' | 'markAvailabilityPending'>;
+    state: Pick<StateManager, 'runAtomic' | 'getRelationStatus' | 'updateFolderScan' | 'markMissingFavoritesInactive' | 'getFolderScan' | 'getFolderIndexSummary' | 'recordFavoriteItem' | 'recordCoverCache' | 'getSourceAvailability' | 'listRelationsForBvid' | 'markAvailabilityPending'>;
     deletions: {
         folder(userId: string, mediaId: number): boolean;
         source(userId: string, mediaId: number, bvid: string): boolean;
@@ -46,7 +46,8 @@ interface ScanDependencies {
 
 export interface FavoriteScanPort {
   all(user: BiliUser, mediaId: number, folderTitle: string): Promise<void>;
-  hot(user: BiliUser, mediaId: number, folderTitle: string, manual: boolean): Promise<number>;
+  /** null means the recent scan reached the end, including an empty folder. */
+  hot(user: BiliUser, mediaId: number, folderTitle: string, manual: boolean): Promise<number | null>;
   history(user: BiliUser, mediaId: number, folderTitle: string, manual: boolean, startAfterPage?: number): Promise<void>;
 }
 /** Owns scan policy and observations; admission, persistent enqueue and progress belong to scheduling control. */
@@ -182,19 +183,31 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
         while (true) {
             const result = await listFavoriteItemsPageWithAuthRetry(user, mediaId, page, 20, { folderTitle, detail: `正在全量扫描第 ${page} 页。` }, assertCurrent);
             assertCurrent();
-            lastTotal = result.total;
+            if (result.total !== undefined) {
+                if (lastTotal !== undefined && lastTotal !== result.total) throw new BiliResponseFormatError('favorite.pagination.total_changed');
+                lastTotal = result.total;
+            }
+            // Count the source page before local deletion filters. A skipped source
+            // is still present in the upstream folder.
+            for (const item of result.items) {
+                if (seenBvids.has(item.bvid)) throw new BiliResponseFormatError('favorite.pagination.duplicate');
+                seenBvids.add(item.bvid);
+            }
             deps.progress({
                 userName: user.name,
                 folderTitle,
                 mediaId,
                 page,
                 pageSize: 20,
-                indexed: seenBvids.size + result.items.length,
+                indexed: seenBvids.size,
                 biliTotal: result.total,
                 detail: `正在全量扫描第 ${page} 页。`,
             });
-            await recordPage(user, mediaId, folderTitle, result.items, page, 20, scanStartedAt, seenBvids, assertCurrent);
+            await recordPage(user, mediaId, folderTitle, result.items, page, 20, scanStartedAt, assertCurrent);
             assertCurrent();
+            if (lastTotal !== undefined && (result.hasMore ? seenBvids.size >= lastTotal : seenBvids.size !== lastTotal)) {
+                throw new BiliResponseFormatError('favorite.pagination.incomplete');
+            }
             deps.state.updateFolderScan(user.id, mediaId, {
                 folderTitle,
                 initStatus: "initializing",
@@ -211,17 +224,23 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
             await deps.sleep(1000 + Math.floor(deps.random() * 2000));
             assertCurrent();
         }
-        deps.state.updateFolderScan(user.id, mediaId, {
-            folderTitle,
-            initStatus: "complete",
-            nextHistoryPage: 1,
-            catchupPage: 1,
-            lastHotScanAt: scanStartedAt,
-            lastHistoryScanAt: scanStartedAt,
-            total: lastTotal,
+        if (lastTotal === undefined && deps.state.getFolderIndexSummary(user.id, mediaId).activeTotal > seenBvids.size) {
+            throw new BiliResponseFormatError('favorite.pagination.unconfirmed_total');
+        }
+        deps.state.runAtomic(() => {
+            assertCurrent();
+            if (lastTotal !== undefined) deps.state.markMissingFavoritesInactive(user.id, mediaId, seenBvids);
+            deps.state.updateFolderScan(user.id, mediaId, {
+                folderTitle, initStatus: "complete", nextHistoryPage: 1, catchupPage: 1,
+                lastHotScanAt: scanStartedAt, lastHistoryScanAt: scanStartedAt, total: lastTotal,
+            });
         });
-        if (!deps.deletions.folder(user.id, mediaId)) {
-            deps.state.markMissingFavoritesInactive(user.id, mediaId, seenBvids);
+    }
+    function checkPageBoundary(result: Awaited<ReturnType<typeof listFavoriteItemsPage>>) {
+        if (result.total === undefined) return;
+        const end = (result.page - 1) * result.pageSize + result.items.length;
+        if (result.hasMore ? end >= result.total : end !== result.total) {
+            throw new BiliResponseFormatError('favorite.pagination.incomplete');
         }
     }
     async function scanHotPages(user: BiliUser, mediaId: number, folderTitle: string, manual: boolean) {
@@ -252,8 +271,16 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
                 biliTotal: result.total,
                 detail: `正在扫描近期第 ${page} 页。`,
             });
-            const pageStats = await recordPage(user, mediaId, folderTitle, result.items, page, 20, undefined, undefined, assertCurrent);
+            const pageStats = await recordPage(user, mediaId, folderTitle, result.items, page, 20, undefined, assertCurrent);
             assertCurrent();
+            checkPageBoundary(result);
+            if (!result.hasMore) {
+                deps.state.updateFolderScan(user.id, mediaId, {
+                    folderTitle, initStatus: "complete", nextHistoryPage: 1, catchupPage: 1,
+                    lastHotScanAt: new Date(deps.now()).toISOString(), total: result.total,
+                });
+                return null;
+            }
             lastPage = page;
             const previousScan = deps.state.getFolderScan(user.id, mediaId, folderTitle);
             deps.state.updateFolderScan(user.id, mediaId, {
@@ -273,7 +300,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
                 burstBudget = hotScanBurstBudget;
             }
             const canStopForKnownPages = page >= minPages && consecutiveKnownPages >= 2 && burstBudget === 0;
-            if (!result.hasMore || canStopForKnownPages) {
+            if (canStopForKnownPages) {
                 break;
             }
             await deps.sleep(1000 + Math.floor(deps.random() * 2000));
@@ -293,11 +320,11 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
         const scan = deps.state.getFolderScan(user.id, mediaId, folderTitle);
         const hasKnownTotal = typeof scan.total === "number" && scan.total > 0;
         const totalPages = hasKnownTotal ? Math.max(1, Math.ceil((scan.total || 0) / 20)) : null;
-        const historyLoopPage = totalPages ? Math.max(startAfterPage + 1, totalPages) : Math.max(startAfterPage + 1, 1);
-        const inCatchupMode = scan.initStatus === "complete" && !manual && totalPages !== null && totalPages > startAfterPage;
-        let page = inCatchupMode
-            ? Math.max(scan.catchupPage || 1, 1)
-            : Math.max(scan.nextHistoryPage || 1, startAfterPage + 1, 1);
+        const inCatchupMode = scan.initStatus === "complete" && !manual;
+        const firstHistoryPage = startAfterPage + 1;
+        if (totalPages && firstHistoryPage > totalPages) throw new BiliResponseFormatError('favorite.pagination.out_of_range');
+        let page = Math.max((inCatchupMode ? scan.catchupPage : scan.nextHistoryPage) || 1, firstHistoryPage);
+        if (totalPages && page > totalPages) page = firstHistoryPage;
         const pagesThisRun = inCatchupMode
             ? historyPagesPerTick
             : (manual ? manualHistoryPagesPerTick : initialHistoryPagesPerTick);
@@ -313,14 +340,14 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
                 biliTotal: result.total,
                 detail: `正在补扫历史第 ${page} 页。`,
             });
-            await recordPage(user, mediaId, folderTitle, result.items, page, 20, undefined, undefined, assertCurrent);
+            await recordPage(user, mediaId, folderTitle, result.items, page, 20, undefined, assertCurrent);
             assertCurrent();
+            checkPageBoundary(result);
             if (!result.hasMore) {
-                const completeWithoutTotal = !manual && !totalPages && page > Math.max(startAfterPage + 1, 1);
                 deps.state.updateFolderScan(user.id, mediaId, {
                     folderTitle,
-                    initStatus: totalPages || completeWithoutTotal ? "complete" : "initializing",
-                    nextHistoryPage: totalPages ? 1 : page + 1,
+                    initStatus: "complete",
+                    nextHistoryPage: 1,
                     catchupPage: 1,
                     lastHistoryScanAt: new Date(deps.now()).toISOString(),
                     total: result.total,
@@ -328,16 +355,11 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
                 break;
             }
             page += 1;
-            let nextCatchupPage = inCatchupMode ? page : (scan.catchupPage || 1);
-            if (inCatchupMode && totalPages) {
-                nextCatchupPage = page > historyLoopPage ? 1 : page;
-            }
-            const hasCompletedInitialScan = Boolean(totalPages && page > totalPages);
             deps.state.updateFolderScan(user.id, mediaId, {
                 folderTitle,
-                initStatus: totalPages ? (inCatchupMode || hasCompletedInitialScan ? "complete" : "initializing") : "initializing",
-                nextHistoryPage: inCatchupMode ? (scan.nextHistoryPage || 1) : (hasCompletedInitialScan ? 1 : page),
-                catchupPage: nextCatchupPage,
+                initStatus: scan.initStatus === "complete" ? "complete" : "initializing",
+                nextHistoryPage: inCatchupMode ? (scan.nextHistoryPage || 1) : page,
+                catchupPage: inCatchupMode ? page : (scan.catchupPage || 1),
                 lastHistoryScanAt: new Date(deps.now()).toISOString(),
                 total: result.total,
             });
@@ -345,7 +367,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
             assertCurrent();
         }
     }
-    async function recordPage(user: BiliUser, mediaId: number, folderTitle: string, items: Awaited<ReturnType<typeof listFavoriteItemsPage>>["items"], page: number, pageSize: number, seenAt: string = new Date(deps.now()).toISOString(), seenBvids: Set<string> | undefined, assertCurrent: ReturnType<typeof checkpoint>) {
+    async function recordPage(user: BiliUser, mediaId: number, folderTitle: string, items: Awaited<ReturnType<typeof listFavoriteItemsPage>>["items"], page: number, pageSize: number, seenAt: string = new Date(deps.now()).toISOString(), assertCurrent: ReturnType<typeof checkpoint>) {
         assertCurrent();
         let newItems = 0;
         const resolved: Array<{item: (typeof items)[number]; indexInPage: number}> = [];
@@ -365,7 +387,6 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
         deps.state.runAtomic(() => {
           assertCurrent();
           for (const {item, indexInPage} of resolved) {
-            seenBvids?.add(item.bvid);
             const previousRelation = deps.state.getRelationStatus(user.id, mediaId, item.bvid);
             const favOrder = (Math.max(1, page) - 1) * Math.max(1, pageSize) + indexInPage + 1;
             const result = deps.state.recordFavoriteItem(user.id, mediaId, folderTitle, item, {

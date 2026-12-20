@@ -7,6 +7,35 @@ import { createTestDir, removeTestDir } from './helpers.js';
 
 const policy = { sampleIntervalMs: 1000, minRuntimeMs: 0, windowMs: 10_000, minBytesPerSecond: 1 };
 
+test('fast stall detection needs five minutes on the same active, uncapped transfer', async () => {
+  let minute = 0, size = 0, active = '', capped = false, broken = false;
+  const stops: number[] = [];
+  const sampler = createDownloadProgressSampler({
+    startedAt: 0, now: () => minute * 60000, activeTransfer: () => active,
+    minimumBytesPerSecond: () => capped ? Number.MIN_VALUE : 10240,
+    readSize: async () => { if (broken) throw Error('io'); return size; },
+    onLowSpeed: () => stops.push(minute), onSamplingFailure() {},
+  });
+  for (; minute <= 29; minute++) {
+    if (minute === 6) { active = 'p1'; capped = true; }
+    if (minute === 12) capped = false;
+    if (minute === 15) size++;
+    if (minute === 18) active = 'p2';
+    broken = minute === 21;
+    if (minute === 24) size++;
+    await sampler.sample();
+  }
+  assert.deepEqual(stops, [29]);
+});
+
+test('leaving active download for muxing prevents a fast stop even at the timeout boundary', async () => {
+  let minute = 0;
+  const sampler = createDownloadProgressSampler({ startedAt: 0, now: () => minute * 60000,
+    activeTransfer: () => minute < 5 ? 'p1' : '', readSize: async () => 100,
+    onSamplingFailure: assert.fail, onLowSpeed: () => assert.fail('premature termination') });
+  for (; minute <= 15; minute++) await sampler.sample();
+});
+
 test('intentional throttling allows slow progress while a genuine stall still retries', async () => {
   let now = 0, size = 0, stops = 0;
   const sampler = createDownloadProgressSampler({ startedAt: 0, now: () => now,

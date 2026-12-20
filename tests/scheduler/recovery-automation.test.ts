@@ -47,16 +47,58 @@ test('stopping invalidates a queued recovery batch before projection reads', asy
   assert.equal(reads, 2);
 });
 
-test('recovery rejection releases the batch for a later explicit retry', async () => {
-  let failed = true;
+test('a failing batch cannot starve later jobs and retries after a cooldown', async () => {
+  let now = 1;
+  const jobs = Array.from({length: 26}, (_, i) => job(String(i)));
+  jobs[0].kind = 'download';
+  const errors: unknown[] = [], seen: string[] = [];
   const service = createRecoveryAutomation({
-    resumeDownload: () => false,
-    jobs: { listDueManualRecovery: () => [job('first')] },
-    now: () => 1, canRun: () => true, generation: () => 0, refreshProjection: () => {},
-    assess: async () => { if (failed) throw new Error('offline'); }, reportError: assert.fail,
+    resumeDownload: () => { throw new Error('bad download'); },
+    jobs: { listDueManualRecovery: (_, __, limit) => jobs.slice(0, limit) },
+    now: () => now, canRun: () => true, generation: () => 0, refreshProjection: () => {},
+    assess: async id => { if (id !== '25') throw new Error('bad upload'); seen.push(id); },
+    reportError: error => errors.push(error),
   });
-  await assert.rejects(service.run(), /offline/);
-  assert.equal(service.busy, false);
-  failed = false;
   await service.run();
+  assert.equal(errors.length, 25);
+  now += 300000;
+  await service.run();
+  assert.deepEqual(seen, ['25']);
+  jobs.pop(); // Successfully recovered jobs leave the due queue.
+  assert.equal(errors.length, 25);
+  now += 300000;
+  await service.run();
+  assert.equal(errors.length, 50);
+  assert.equal(service.busy, false);
+});
+
+test('two full batches of errors still allow new and edited jobs through before retries', async () => {
+  let now = 1;
+  const jobs = Array.from({ length: 51 }, (_, i) => job(String(i)));
+  const seen: string[] = [];
+  const service = createRecoveryAutomation({
+    resumeDownload: () => false, jobs: { listDueManualRecovery: (_, __, limit) => jobs.slice(0, limit) },
+    now: () => now, canRun: () => true, generation: () => 0, refreshProjection() {},
+    assess: async id => { seen.push(id); throw new Error('bad upload'); }, reportError() {},
+  });
+  await service.run();
+  now += 300000;
+  await service.run();
+  jobs[30].updatedAt++;
+  now += 300000;
+  await service.run();
+  assert.deepEqual(seen.slice(50, 53), ['30', '50', '0']);
+});
+
+test('database outages still stop the batch and release ownership', async () => {
+  const seen: string[] = [];
+  const service = createRecoveryAutomation({
+    resumeDownload: () => false, jobs: { listDueManualRecovery: () => [job('a'), job('b')] },
+    now: () => 1, canRun: () => true, generation: () => 0, refreshProjection() {},
+    assess: async id => { seen.push(id); throw Object.assign(new Error('disk'), { code: 'SQLITE_IOERR_WRITE' }); },
+    reportError: assert.fail,
+  });
+  await assert.rejects(service.run(), /disk/);
+  assert.deepEqual(seen, ['a']);
+  assert.equal(service.busy, false);
 });

@@ -24,6 +24,7 @@ export interface LogEntry {
 }
 
 const MAX_LOG_ENTRIES = 500;
+const progressLine = /^下载[:：]\s*\d+(?:\.\d+)?\s*(?:bytes?|[KMGT]?i?B)\s*\/\s*\d+(?:\.\d+)?\s*(?:bytes?|[KMGT]?i?B)\s*\(\d+(?:\.\d+)?%\)\s*-\s*(\d+(?:\.\d+)?)\s*(?:bytes?|[KMGT]?i?B)\/s$/i;
 export const logsPath = path.join(dataDir, "logs.json");
 const logTypes = ["download", "upload", "system"] as const;
 const logLevels = ["info", "warn", "error"] as const;
@@ -87,6 +88,7 @@ export class LogManager extends EventEmitter {
   private pending: Promise<void> | null = null;
   private closing: Promise<void> | null = null;
   private closed = false;
+  private readonly lastProgress = new Map<string, { at: number; stalled?: string }>();
 
   constructor(filePath = logsPath) {
     super();
@@ -98,9 +100,34 @@ export class LogManager extends EventEmitter {
 
   push(entry: LogEntry) {
     const sanitizedEntry = this.sanitizeEntry(entry);
+    const { bvid, type, level, raw } = sanitizedEntry;
+    const line = bvid && type === 'download' && level === 'info' ? stripTimestampPrefix(raw) : '';
+    const progress = progressLine.exec(line);
+    if (progress && bvid) {
+      const at = Date.parse(entry.timestamp);
+      const last = this.lastProgress.get(bvid);
+      const stalled = Number(progress[1]) === 0 ? line : undefined;
+      if (last && at >= last.at && (at - last.at < 10_000 || last.stalled === line)) {
+        if (!stalled) last.stalled = undefined;
+        this.emit("log", sanitizedEntry);
+        return;
+      }
+      this.lastProgress.set(bvid, { at, stalled });
+      if (this.lastProgress.size > MAX_LOG_ENTRIES) this.lastProgress.delete(this.lastProgress.keys().next().value!);
+    } else if (bvid && type === 'download') {
+      this.lastProgress.delete(bvid);
+    }
     this.entries.push(sanitizedEntry);
     if (this.entries.length > MAX_LOG_ENTRIES) {
-      this.entries.splice(0, this.entries.length - MAX_LOG_ENTRIES);
+      // Repetitive progress must not evict the only record of a failure.
+      let index = this.entries.findIndex(item => item.level === 'info' && item.type === 'download'
+        && progressLine.test(stripTimestampPrefix(item.raw)));
+      if (index === MAX_LOG_ENTRIES) index = this.entries.findIndex(item => item.level === 'info');
+      this.entries.splice(index < 0 ? 0 : index, 1);
+      if (index === MAX_LOG_ENTRIES) {
+        this.emit("log", sanitizedEntry);
+        return;
+      }
     }
     this.dirty = true;
     this.schedulePersist();
@@ -116,6 +143,7 @@ export class LogManager extends EventEmitter {
   }
 
   reload() {
+    this.lastProgress.clear();
     this.cancelPendingCommit();
     this.dirty = false;
     const stored = readStoredLogEntries(this.filePath);
@@ -125,6 +153,7 @@ export class LogManager extends EventEmitter {
   }
 
   clear() {
+    this.lastProgress.clear();
     this.cancelPendingCommit();
     this.dirty = false;
     this.entries = [];

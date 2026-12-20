@@ -68,13 +68,6 @@ export function createVerificationHandlers(deps: Dependencies) {
         deps.dispatchPersistentJobs();
         return;
       }
-      const nextAt = deps.now() + Math.max(2_000, UPLOAD_VERIFY_SCHEDULE_MS[Math.min(UPLOAD_VERIFY_SCHEDULE_MS.length - 1, Number(job.attempts || 0))] || 10 * 60_000);
-      const reason = "正式文件等待远端确认，未重复上传";
-      if (!payload.historyOnly) {
-        for (const pending of transfer.pendingChecks || []) {
-          deps.stateManager.deferUploadFileVerification(task.bvid, task.userId, task.mediaId, pending.finalFile, nextAt, reason);
-        }
-      }
       // Keep the same timeout and manual recovery state machine as legacy
       // verification jobs. The transfer session only changes how a check is
       // performed; it must not make an invisible upload wait forever.
@@ -143,60 +136,81 @@ export function createVerificationHandlers(deps: Dependencies) {
 
   function deferMissingUploadVerification(task: UploadVerificationTask, job: PersistentJobRecord, payload: ReturnType<typeof parseVerificationPayload>) {
     const encodingRetry = task.encodingRetry || parseEncodingRetryContext(payload.encodingRetry);
+    const acceptedAt = Date.parse(payload.putCompletedAt || "");
+    let confirmed = Number.isFinite(acceptedAt);
+    let startedAt = confirmed ? acceptedAt : job.createdAt;
+    // The job's original file may already be verified on subsequent checks.
+    const pendingPaths = new Set(task.transferResult?.pendingChecks?.map(file => file.finalFile));
+    for (const file of task.transferResult?.files || []) {
+      if (file.verificationStatus === "awaiting_verification") pendingPaths.add(file.path);
+    }
+    function recordParts(reason: string, nextAt?: number) {
+      if (payload.historyOnly || encodingRetry) return;
+      deps.stateManager.runAtomic(() => {
+        for (const file of task.transferResult?.files || []) {
+          if (file.verificationStatus === "verified" && !pendingPaths.has(file.path)) {
+            deps.stateManager.markUploadFileVerified(task.bvid, task.userId, task.mediaId, file.path, { partOnly: true });
+          }
+        }
+        for (const path of pendingPaths) {
+          if (nextAt === undefined) deps.stateManager.failUploadFileVerification(task.bvid, task.userId, task.mediaId, path, reason);
+          else deps.stateManager.deferUploadFileVerification(task.bvid, task.userId, task.mediaId, path, nextAt, reason);
+        }
+      });
+    }
     if (payload.sessionId) {
       const session = deps.transferSessions.get(String(payload.sessionId));
       const generation = Number.isInteger(payload.sessionGeneration)
         ? Number(payload.sessionGeneration)
         : session?.generation;
-      const fallbackPutAt = Date.parse(String(payload.putCompletedAt || ""));
       const pendingFiles = session && generation === session.generation
         ? deps.transferSessions.listFiles(session.id, generation).filter((file) => file.status === "awaiting_remote")
         : [];
+      for (const file of pendingFiles) pendingPaths.add(file.finalPath);
+      // Older jobs could contain an inferred timestamp. Only per-file checkpoints
+      // prove acceptance. Job creation bounds read-only checks after an interruption.
+      confirmed = pendingFiles.length > 0 && pendingFiles.every(file => Boolean(file.putAcceptedAt));
+      const checkStarts = pendingFiles.map(file => file.putAcceptedAt || job.createdAt);
+      if (checkStarts.length) startedAt = Math.max(...checkStarts);
       const timing = computeUploadVerificationTiming(
-        pendingFiles.map((file) => file.putAcceptedAt || fallbackPutAt).filter((value) => Number.isFinite(value)),
+        checkStarts,
         deps.now(),
       );
       if (!timing.timedOut && timing.nextAt !== undefined) {
         const nextAt = Math.max(deps.now() + 1_000, timing.nextAt);
-        const reason = "远端暂不可见，按各文件PUT时间继续确认";
+        const reason = confirmed ? "远端暂不可见，按各文件PUT时间继续确认" : "上传结果未确认，正在检查远端文件";
+        recordParts(reason, nextAt);
         deps.jobStore.defer(job.id, deps.leaseOwner, reason, nextAt);
-        if (!payload.historyOnly) {
-          for (const file of pendingFiles) {
-            deps.stateManager.deferUploadFileVerification(task.bvid, task.userId, task.mediaId, file.finalPath, nextAt, reason);
-          }
-        }
         deps.schedulePersistentJobWake();
         return;
       }
     }
-    const putAt = Date.parse(String(payload.putCompletedAt || "")) || deps.now();
-    const elapsed = Math.max(0, deps.now() - putAt);
+    if (!task.transferResult && !pendingPaths.size) pendingPaths.add(task.remoteFile);
+    const elapsed = Math.max(0, deps.now() - startedAt);
     const nextDelay = UPLOAD_VERIFY_SCHEDULE_MS.find((delayMs) => delayMs > elapsed + 250);
     if (nextDelay !== undefined) {
-      const nextAt = Math.max(deps.now() + 1_000, putAt + nextDelay);
+      const nextAt = Math.max(deps.now() + 1_000, startedAt + nextDelay);
       const reason = "远端暂不可见，等待下一次确认";
+      recordParts(reason, nextAt);
       deps.jobStore.retry(job.id, deps.leaseOwner, reason, nextAt);
-      if (!payload.historyOnly) {
-        deps.stateManager.deferUploadFileVerification(task.bvid, task.userId, task.mediaId, task.remoteFile, nextAt, reason);
-      }
       deps.schedulePersistentJobWake();
       return;
     }
 
-    const reason = "PUT 已成功，但远端在 10 分钟内仍不可见；已暂停自动重传，将继续低频只读复核";
+    const reason = confirmed
+      ? "远端已接受上传，但 10 分钟后仍未查到文件；已暂停自动重传，将继续低频只读复核"
+      : "未收到上传成功确认，复核后仍未查到远端文件；已暂停自动重传，请检查后重试";
     if (encodingRetry) {
       deps.finishEncodingRetryFailure(
         task.bvid,
         encodingRetry,
-        `编码替换上传后远端在 10 分钟内仍不可见，${reason}`,
+        `编码替换未完成，${reason}`,
         "missing",
         task.persistentJobId,
       );
       return;
     }
-    if (!payload.historyOnly) {
-      deps.stateManager.failUploadFileVerification(task.bvid, task.userId, task.mediaId, task.remoteFile, reason);
-    }
+    recordParts(reason);
     const manualRecovery = deps.queueUploadWork({
       bvid: task.bvid,
       localDir: String(payload.localDir || ""),
@@ -350,7 +364,7 @@ export function createVerificationHandlers(deps: Dependencies) {
         deps.finishEncodingRetryFailure(task.bvid, encodingRetry, `编码替换远端确认失败：${failure.summary}`, "error", task.persistentJobId);
         return;
       }
-      deps.stateManager.failUploadFileVerification(task.bvid, task.userId, task.mediaId, task.remoteFile, failure.summary);
+      if (!job.payload.historyOnly) deps.stateManager.failUploadFileVerification(task.bvid, task.userId, task.mediaId, failure.remotePath || task.remoteFile, failure.summary);
     }
     deps.scheduleUploadProbe();
     deps.schedulePersistentJobWake();

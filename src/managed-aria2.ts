@@ -10,6 +10,7 @@ import { ARIA2_DOWNLOAD_ARGS } from './aria2-options.js';
 export interface DownloadTransport {
   configPath: string;
   progressBytes(): Promise<number>;
+  activeTransfer?(): string;
   minimumProgressRate(): number;
   progressWindowMs(): number;
   release(): Promise<void>;
@@ -187,9 +188,11 @@ export class ManagedAria2 {
       await fs.writeFile(configPath, JSON.stringify({ endpoint: engine.endpoint, secret: engine.secret, gidPrefix: prefix, options }), { mode: 0o600 });
     } catch (error) { this.owners.delete(prefix); throw error; }
     let released = false;
+    let activeTransfer = '';
     let releasePromise: Promise<void> | undefined;
     return {
       configPath,
+      activeTransfer: () => activeTransfer,
       minimumProgressRate: () => this.rate > 0 ? Number.MIN_VALUE : 10 * 1024,
       // At tiny caps a socket-sized read can legitimately take longer than
       // the normal window; do not mistake waiting for that allowance for a stall.
@@ -198,8 +201,9 @@ export class ManagedAria2 {
         : 600_000,
       progressBytes: async () => {
         if (released) throw new Error('Download transport has been released');
-        return (await this.transfers(engine)).filter(row => row.gid.startsWith(prefix))
-          .reduce((sum, row) => sum + row.completedLength, 0);
+        const owned = (await this.transfers(engine)).filter(row => row.gid.startsWith(prefix));
+        activeTransfer = owned.filter(row => row.status === 'active').map(row => row.gid).sort().join(',');
+        return owned.reduce((sum, row) => sum + row.completedLength, 0);
       },
       release: () => releasePromise ??= (async () => {
         released = true;

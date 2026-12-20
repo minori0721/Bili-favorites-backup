@@ -63,6 +63,37 @@ async function fixture(acceptRecovery = true) {
     close: async () => { restoreWrites(); state.close(); await removeTestDir(root); } };
 }
 
+for (const expired of [false, true]) {
+  test(`multi-part verification updates only the still missing parts, expired=${expired}`, async () => {
+    const f = await fixture();
+    try {
+      const session = f.sessions.ensure({ dedupeKey: 'parts', bvid, userId: 'u1', mediaId: 1,
+        localDir: f.root, remotePath: '/target' });
+      const names = ['video.mp4', 'p2.mp4', 'p3.mp4'];
+      const files = names.map((name, i) => {
+        const file = f.sessions.ensureFile(session.id, { relativePath: name, name, expectedSize: 12 }, session.generation)!;
+        f.sessions.updateFile(session.id, name, { status: i ? 'awaiting_remote' : 'verified',
+          putAcceptedAt: Date.now() - (expired ? 660000 : 100) }, session.generation);
+        return { name, path: file.finalPath, size: 12, localRelativePath: name, verificationStatus: 'awaiting_verification' as const };
+      });
+      f.state.markUploadedPendingVerification(bvid, '/target', files, 'u1', 1);
+      const task = f.task({ sessionId: session.id, sessionGeneration: session.generation, files: names });
+      task.result = { status: 'missing' };
+      task.transferResult = { remotePath: '/target', sessionId: session.id, sessionGeneration: session.generation,
+        allVerified: false, files: [{ ...files[0], verificationStatus: 'verified' }, ...files.slice(1)],
+        pendingChecks: files.slice(1).map(file => ({ remoteFile: file.path, finalFile: file.path, expectedSize: 12, localRelativePath: file.name })) };
+      f.handlers.completed(task);
+      const relation = f.state.getDatabase().getRelation('u1:1:' + bvid)!;
+      const expected = expired ? 'failed' : 'awaiting_verification';
+      assert.deepEqual(relation.remoteFiles?.map(file => file.verificationStatus), ['verified', expected, expected]);
+      if (!expired) assert.deepEqual(relation.remoteFiles?.map(file => file.verifyAttempts), [1, 1, 1]);
+      assert.equal(relation.backupStatus, expired ? 'upload_failed' : 'uploaded');
+      assert.deepEqual(f.cleanup, []);
+      assert.equal(f.jobs.findByDedupeKey('upload:u1:1:BVVERIFY:/target:main')?.status, expired ? 'manual_wait' : undefined);
+    } finally { await f.close(); }
+  });
+}
+
 for (const outcome of ['verified', 'mismatch'] as const) {
   test(`legacy ${outcome} rolls back archive, memory and job together on SQLite failure`, async () => {
     const f = await fixture();

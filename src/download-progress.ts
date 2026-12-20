@@ -27,12 +27,13 @@ export async function readDownloadDirectorySize(directory: string): Promise<numb
 
 interface Dependencies {
   readSize(): Promise<number>;
+  activeTransfer?(): string;
   now(): number;
   startedAt: number;
   minimumBytesPerSecond?(): number;
   windowMs?(): number;
   onSamplingFailure(error: unknown): void;
-  onLowSpeed(input: { bytesPerSecond: number; seconds: number; runtimeMs: number }): void;
+  onLowSpeed(input: { bytesPerSecond: number; seconds: number; runtimeMs: number; stalled?: boolean }): void;
 }
 
 /** The process owns the timer; this sampler owns one in-flight read and its valid window. */
@@ -41,6 +42,8 @@ export function createDownloadProgressSampler(deps: Dependencies, policy = downl
   let pending: Promise<void> | undefined;
   let stopped = false;
   let samplingFailed = false;
+  let unchangedSince = 0;
+  let activeTransfer = '';
   let minimumRate = deps.minimumBytesPerSecond?.() ?? policy.minBytesPerSecond;
   let windowMs = deps.windowMs?.() ?? policy.windowMs;
 
@@ -64,6 +67,18 @@ export function createDownloadProgressSampler(deps: Dependencies, policy = downl
     minimumRate = nextMinimumRate;
     windowMs = nextWindowMs;
     const previous = samples[samples.length - 1];
+    // Only an active, uncapped aria2 transfer is evidence of a network stall.
+    // No active GID means the downloader may be muxing, waiting or probing.
+    const active = minimumRate === Number.MIN_VALUE ? '' : deps.activeTransfer?.() || '';
+    if (!previous || active !== activeTransfer || previous.size !== size || now < previous.at
+      || now - previous.at > policy.sampleIntervalMs * 2) unchangedSince = now;
+    activeTransfer = active;
+    if (active && now - unchangedSince >= 5 * 60_000) {
+      stopped = true;
+      samples.length = 0;
+      deps.onLowSpeed({bytesPerSecond: 0, seconds: (now - unchangedSince) / 1000, runtimeMs: now - deps.startedAt, stalled: true});
+      return;
+    }
     // Merging removes temporary tracks; a shrinking directory starts a new baseline.
     if (previous && (size < previous.size || now < previous.at)) samples.length = 0;
     samples.push({ at: now, size });

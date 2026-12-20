@@ -28,21 +28,27 @@ import { createTestDir, removeTestDir, testConfig } from "./helpers.js";
 import { createRemoteFileResolver } from "../src/remote-file-resolver.js";
 import { configureTransferBandwidth } from '../src/transfer-bandwidth.js';
 import { createHash } from 'node:crypto';
+import { decodeStoredConfig, normalizeLoadedConfig, parseConfigPatch } from '../src/config.js';
+import { withUploadPath } from '../src/openlist-upload.js';
 import type { UploadFileContentRead } from '../src/upload-content-proof.js';
 
 const noopLog = { push() {} };
 
-for (const failure of ['none', 'put', 'verify', 'checkpoint'] as const) test(`upload checkpoints reflect stream completion and real PUT acceptance: ${failure}`, async () => {
+for (const uploadTransport of ['webdav', 'openlist'] as const)
+for (const failure of ['none', 'put', 'verify', 'checkpoint'] as const) test(`${uploadTransport} checkpoints reflect stream completion and real PUT acceptance: ${failure}`, async () => {
   const runtime = await createTestDir('upload-fingerprint');
   const database = new StateDatabase(path.join(runtime, 'state.sqlite'));
   const sessions = new TransferSessionStore(database);
-  const server = await startWebDavServer({ failFirstPut: failure === 'put', remoteSizeOffset: failure === 'verify' ? 1 : 0 });
+  const server = await startWebDavServer({
+    failFirstPut: failure === 'put', remoteSizeOffset: failure === 'verify' ? 1 : 0,
+    native: {code: failure === 'put' ? 500 : 200, message: failure === 'put' ? 'failed' : 'success'},
+  });
   const body = Buffer.alloc(130_000, 37);
   const contents: UploadFileContentRead[] = [];
   let sessionId = '';
   try {
     await fs.promises.writeFile(path.join(runtime, 'v.mp4'), body);
-    const upload = () => uploadWithAList(runtime, '/target', testConfig({ alistUrl: server.url }), {
+    const upload = () => uploadWithAList(runtime, '/target', testConfig({ alistUrl: server.url, uploadTransport }), {
       transferSessionStore: sessions, files: ['v.mp4'], bvid: 'BVHASH', verificationDelaysMs: [0], log: noopLog,
       onPreparedSession: session => { sessionId = session.id; },
       onFileContentRead: file => {
@@ -64,10 +70,11 @@ for (const failure of ['none', 'put', 'verify', 'checkpoint'] as const) test(`up
   } finally { await server.close(); database.close(); await removeTestDir(runtime); }
 });
 
-test('configured upload bandwidth limits the real verified upload entry point', async () => {
+for (const uploadTransport of ['webdav', 'openlist'] as const)
+test(`configured upload bandwidth limits the real verified ${uploadTransport} upload entry point`, async () => {
   const runtime = await createTestDir('configured-upload-bandwidth');
-  const server = await startWebDavServer({});
-  const config = testConfig({ alistUrl: server.url, uploadLimitMBps: 0.125 });
+  const server = await startWebDavServer({native:{code:200,message:'success'}});
+  const config = testConfig({ alistUrl: server.url, uploadTransport, uploadLimitMBps: 0.125 });
   const body = Buffer.alloc(128 * 1024, 90);
   try {
     await fs.promises.writeFile(path.join(runtime, 'video.mp4'), body);
@@ -187,6 +194,8 @@ function xmlEscape(value: string) {
 }
 
 async function startWebDavServer(options: {
+  native?: { code: number; message: string; data?: unknown };
+  removeParentOnLogin?: boolean;
   abortAfterBytes?: number;
   failFirstPut?: boolean;
   failPutName?: string;
@@ -199,6 +208,7 @@ async function startWebDavServer(options: {
   remoteSizeOffset?: number;
   putStatus?: 201 | 204;
   writeBeforePutFailure?: boolean;
+  failLookupAfterPut?: boolean;
   visibilityDelayPropfinds?: number;
   existingFiles?: Record<string, Buffer>;
 } = {}) {
@@ -212,6 +222,12 @@ async function startWebDavServer(options: {
 
   const server = http.createServer(async (req, res) => {
     const requestPath = decodeURIComponent(new URL(req.url || "/", "http://127.0.0.1").pathname).replace(/\/$/, "") || "/";
+    if (requestPath === '/api/auth/login') {
+      req.resume();
+      if (options.removeParentOnLogin) directories.delete('/dav/target');
+      res.end(JSON.stringify({code: 200, data: {token: 'test-only'}}));
+      return;
+    }
     if (req.method === "MKCOL") {
       directories.add(requestPath);
       res.statusCode = 201;
@@ -219,6 +235,10 @@ async function startWebDavServer(options: {
       return;
     }
     if (req.method === "PROPFIND") {
+      if (options.failLookupAfterPut && puts.length) {
+        res.writeHead(503).end();
+        return;
+      }
       const isDirectory = directories.has(requestPath);
       const body = files.get(requestPath);
       const hidden = hiddenChecks.get(requestPath) || 0;
@@ -254,6 +274,13 @@ async function startWebDavServer(options: {
       } catch { res.destroy(); return; }
       const body = Buffer.concat(chunks);
       puts.push({ path: requestPath, headers: req.headers, body });
+      if (requestPath === '/api/fs/put' && options.native) {
+        if (options.native.code === 200 || options.writeBeforePutFailure) {
+          files.set('/dav' + decodeURIComponent(String(req.headers['file-path'])), body);
+        }
+        res.end(JSON.stringify(options.native));
+        return;
+      }
       putCount += 1;
       if (options.failFirstPut && putCount === 1) {
         res.statusCode = 500;
@@ -324,6 +351,58 @@ async function startWebDavServer(options: {
     setFailMoveName: (value?: string) => { failMoveName = value; },
     close: () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
   };
+}
+
+test('native upload is opt-in and rejects invalid transport settings', () => {
+  assert.equal(normalizeLoadedConfig({}).uploadTransport, 'webdav');
+  assert.equal(normalizeLoadedConfig(decodeStoredConfig({uploadTransport:'openlist'})).uploadTransport, 'openlist');
+  assert.equal(parseConfigPatch({uploadTransport:'auto'}).ok, false);
+});
+
+test('an active destination rejects a second writer across transports and releases after failure', async () => {
+  const cfg = testConfig();
+  await assert.rejects(withUploadPath(cfg, '/folder/A.mp4', async () => {
+    await assert.rejects(withUploadPath({...cfg, alistUrl: cfg.alistUrl + '/dav'}, '/folder/a.mp4', async () => 1), /同一目标/);
+    assert.equal(await withUploadPath(cfg, '/folder/B.mp4', async () => 2), 2);
+    throw Error('interrupted');
+  }), /interrupted/);
+  assert.equal(await withUploadPath(cfg, '/folder/A.mp4', async () => 3), 3);
+});
+
+for (const mode of ['success','quota','collision','missing parent','async','lost','auth'] as const) {
+  test('native upload with DAV verification: ' + mode, async () => {
+    const dir = await createTestDir('native-upload');
+    const native = mode === 'collision' ? {code:403,message:'file exists'}
+      : mode === 'auth' ? {code:401,message:'denied'}
+      : mode === 'async' ? {code:200,message:'ok',data:{task:{id:'test'}}}
+      : mode === 'lost' ? {code:500,message:'internal server error'}
+      : mode === 'success' ? {code:200,message:'success'}
+      : {code:500,message:'err_code: UserDayFlowOverLimited ,err_msg: private-detail'};
+    const server = await startWebDavServer({native, removeParentOnLogin: mode === 'missing parent', writeBeforePutFailure: mode === 'lost'});
+    try {
+      const name = '中文 #+%.mp4';
+      const bytes = Buffer.alloc(150000, 12);
+      await fs.promises.writeFile(path.join(dir,name),bytes);
+      const upload = uploadWithAList(dir,'/target',testConfig({alistUrl:server.url+'/dav',uploadTransport:'openlist'}),{log:noopLog,verificationDelaysMs:[0]});
+      if (mode === 'success') assert.equal((await upload).allVerified,true);
+      else await assert.rejects(upload, error => {
+        assert.ok(error instanceof UploadOperationError);
+        assert.doesNotMatch(JSON.stringify(error), /private-detail|test-only/);
+        if (mode === 'quota') assert.equal(error.uploadFailure.remoteErrorCode,'UserDayFlowOverLimited');
+        if (mode === 'collision') assert.equal(error.uploadFailure.status,409);
+        if (mode === 'lost') assert.equal(error.uploadFailure.code,'UPLOAD_UNCONFIRMED_TARGET');
+        return true;
+      });
+      assert.equal(server.puts.length,mode === 'missing parent' ? 0 : 1);
+      for (const put of server.puts) {
+        assert.equal(put.path,'/api/fs/put');
+        assert.equal(put.headers.overwrite,'false');
+        assert.equal(put.headers['as-task'],'false');
+        assert.equal(decodeURIComponent(String(put.headers['file-path'])),'/target/'+name);
+        assert.deepEqual(put.body,bytes);
+      }
+    } finally { await server.close(); await removeTestDir(dir); }
+  });
 }
 
 test('an interrupted partial upload never creates a complete-file fingerprint or PUT receipt', async () => {
@@ -1246,6 +1325,29 @@ test("persistent direct upload keeps the compatible filename fallback without MO
   }
 });
 
+test("a later part size conflict reports that path without writing either part again", async () => {
+  const runtime = await createTestDir("multi-part-conflict");
+  const server = await startWebDavServer();
+  const database = new StateDatabase(":memory:");
+  try {
+    const files = ["p1.mp4", "p2.mp4"];
+    for (const name of files) await fs.promises.writeFile(path.join(runtime, name), name);
+    const sessions = new TransferSessionStore(database);
+    const config = testConfig({ alistUrl: server.url });
+    const first = await uploadWithAList(runtime, "/target", config, {
+      files, cleanupLocal: false, bvid: "BVPARTS", transferSessionStore: sessions, verificationDelaysMs: [0], log: noopLog,
+    });
+    server.files.set("/dav/target/p2.mp4", Buffer.from("conflict"));
+    await assert.rejects(resumeUploadSession(config, sessions, first.sessionId!, { log: noopLog }),
+      (error: unknown) => error instanceof UploadOperationError && error.uploadFailure.remotePath === "/target/p2.mp4");
+    assert.equal(server.puts.length, 2);
+  } finally {
+    database.close();
+    await server.close();
+    await removeTestDir(runtime);
+  }
+});
+
 test("direct upload confirmation does not repeat PUT, while explicit recovery permits one retry", async () => {
   const runtime = await createTestDir("upload-transfer-recovery");
   const server = await startWebDavServer();
@@ -1491,6 +1593,108 @@ test("extended-header fallback refuses a second PUT when remote absence is unkno
   } finally {
     await removeTestDir(runtime);
   }
+});
+
+test("OpenList generic PUT 500 retries only confirmed missing four-byte names and preserves BV identifiers", async t => {
+  const examples = [
+    ["🐰动物日记🥕-BV1Example01.mp4", "动物日记-BV1Example01.mp4"],
+    ["⚡城市夜景😈-BV1Example02.mp4", "⚡城市夜景-BV1Example02.mp4"],
+    ["旅行紀錄🤗-BV1Example03.mp4", "旅行紀錄-BV1Example03.mp4"],
+    ["星空 ˙˖Ი𐑼⋆-BV1Example04.mp4", "星空 ˙˖Ი⋆-BV1Example04.mp4"],
+  ];
+  for (const [i, [name, readable]] of examples.entries()) await t.test(name, async () => {
+    const runtime = await createTestDir("upload-openlist-500");
+    const server = await startWebDavServer({ failPutName: name, failPutStatus: 500, failPutBody: "Internal Server Error" });
+    const database = new StateDatabase(":memory:");
+    const sessions = new TransferSessionStore(database);
+    try {
+      await fs.promises.writeFile(path.join(runtime, name), "original");
+      assert.equal(buildCompatibilityUploadName(name), readable);
+      if (i === 3) server.files.set("/dav/target/" + readable, Buffer.from("existing"));
+      const expected = i === 3 ? buildCompatibilityUploadName(name, new Set([readable])) : readable;
+      const result = await uploadWithAList(runtime, "/target", testConfig({ alistUrl: server.url }), {
+        cleanupLocal: false, files: [name], bvid: "BVTEST", transferSessionStore: i ? sessions : undefined,
+        verificationDelaysMs: [0], log: noopLog,
+      });
+      assert.deepEqual(server.puts.map(p => p.path), ["/dav/target/" + name, "/dav/target/" + expected]);
+      assert.equal(result.allVerified, true);
+      assert.equal(result.files[0].name, expected);
+      if (i) assert.equal(sessions.listFiles(result.sessionId!)[0].finalPath, "/target/" + expected);
+      if (i === 3) assert.equal(server.files.get("/dav/target/" + readable)?.toString(), "existing");
+      assert.equal(await fs.promises.readFile(path.join(runtime, name), "utf8"), "original");
+    } finally {
+      database.close();
+      await server.close();
+      await removeTestDir(runtime);
+    }
+  });
+});
+
+test("restart after switching paths never reuses an old PUT receipt or repeats the upload", async () => {
+  const runtime = await createTestDir("upload-rename-restart");
+  const name = "🐰-BV1Example01.mp4";
+  const server = await startWebDavServer();
+  const database = new StateDatabase(":memory:");
+  const sessions = new TransferSessionStore(database);
+  const config = testConfig({ alistUrl: server.url });
+  try {
+    await fs.promises.writeFile(path.join(runtime, name), "original");
+    const result = await uploadWithAList(runtime, "/target", config, {
+      cleanupLocal: false, files: [name], bvid: "BV1Example01", transferSessionStore: sessions,
+      verificationDelaysMs: [0], log: noopLog,
+    });
+    const id = result.sessionId!;
+    assert.ok(sessions.getFile(id, name)?.putAcceptedAt);
+    server.files.clear();
+    sessions.updateFile(id, name, { status: "awaiting_remote", verifiedAt: null });
+    const rejecting = await startWebDavServer({ failPutName: name, failPutStatus: 500, failPutBody: "Internal Server Error" });
+    try {
+      const target = testConfig({ alistUrl: rejecting.url });
+      let grants = 0;
+      await assert.rejects(resumeUploadSession(target, sessions, id, {
+        reuploadAuthorizedFiles: [name], consumeReuploadPermission: () => ++grants === 1,
+        onFileContentRead: file => { if (file.finalPath !== "/target/" + name) throw new Error("interrupted"); },
+        verificationDelaysMs: [0], log: noopLog,
+      }));
+      assert.equal(grants, 1);
+      const switched = sessions.getFile(id, name)!;
+      assert.equal(switched.name, buildCompatibilityUploadName(name));
+      assert.equal(switched.putAcceptedAt, undefined);
+      const count = rejecting.puts.length;
+      const check = await resumeUploadSession(target, sessions, id, { log: noopLog });
+      assert.equal(check.allVerified, false);
+      assert.equal(check.files[0].putCompletedAt, undefined);
+      assert.equal(rejecting.puts.length, count);
+    } finally {
+      await rejecting.close();
+    }
+  } finally {
+    database.close();
+    await server.close();
+    await removeTestDir(runtime);
+  }
+});
+
+test("ambiguous, unrelated and already-written PUT failures never trigger a second name", async t => {
+  for (const scenario of ["written", "unknown", "ordinary", "quota", "network"]) await t.test(scenario, async () => {
+    const runtime = await createTestDir("upload-openlist-no-retry");
+    const name = scenario === "ordinary" ? "中文⚡.mp4" : "🐰-BV1Example01.mp4";
+    const server = await startWebDavServer({
+      failPutName: name, failPutStatus: 500, failPutBody: scenario === "network" ? "upstream timeout" : "Internal Server Error",
+      failPutHeaders: scenario === "quota" ? { "x-openlist-error-code": "UserDayFlowOverLimited" } : undefined,
+      writeBeforePutFailure: scenario === "written", failLookupAfterPut: scenario === "unknown",
+    });
+    try {
+      await fs.promises.writeFile(path.join(runtime, name), "original");
+      await assert.rejects(uploadWithAList(runtime, "/target", testConfig({ alistUrl: server.url }), {
+        cleanupLocal: false, verificationDelaysMs: [0], log: noopLog,
+      }));
+      assert.equal(server.puts.length, 1);
+    } finally {
+      await server.close();
+      await removeTestDir(runtime);
+    }
+  });
 });
 
 test("a four-byte filename falls back once and records the verified compatible remote path", async () => {

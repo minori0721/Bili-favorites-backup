@@ -75,6 +75,7 @@ import {
   type RemoteDirectoryClient,
 } from "./remote-file-resolver.js";
 import { buildDavClient as buildSharedDavClient, getRemoteBackendProfile, type RemoteBackendProfile } from "./remote-storage.js";
+import { prepareOpenListUpload, withUploadPath } from "./openlist-upload.js";
 import { isRemotePathWithin, normalizeRemotePath, remoteBasename, remoteDirname } from "./remote-path.js";
 import { SkippedPreviewCollector } from "./preview-summary.js";
 
@@ -246,6 +247,11 @@ export function buildCompatibilityUploadName(fileName: string, reservedNames: Re
   const stem = extension ? normalizedName.slice(0, -extension.length) : normalizedName;
   const safeStem = stripUnsafeRemoteNameCharacters(stripFourByteCharacters(stem)) || "file";
   const safeExtension = stripUnsafeRemoteNameCharacters(stripFourByteCharacters(extension));
+  const readable = safeStem + safeExtension;
+  if (hasFourByteCharacters(stem) && /(?:^|[^a-zA-Z0-9])BV[a-zA-Z0-9]{10}(?![a-zA-Z0-9])/.test(safeStem)
+    && Buffer.byteLength(readable, "utf8") <= 220 && !reservedNames.has(readable)) {
+    return readable;
+  }
   const digest = crypto.createHash("sha256").update(normalizedName, "utf8").digest("hex").slice(0, 10);
   const suffix = `-${digest}`;
   const stemLimit = Math.max(1, 220 - Buffer.byteLength(safeExtension, "utf8") - Buffer.byteLength(suffix, "utf8"));
@@ -452,7 +458,7 @@ async function verify405WrittenFile(
   throw notVisible;
 }
 
-async function confirmRemoteMissing(resolver: RemoteFileResolver, remoteFile: string) {
+async function confirmRemoteMissing(resolver: RemoteFileResolver, remoteFile: string, requireVisibleParent = false) {
   // A rejected PUT can be reported after a provider has accepted the body.
   // Require a short bounded window of consistent absence before retrying with
   // different headers; otherwise leave the upload awaiting verification.
@@ -460,7 +466,7 @@ async function confirmRemoteMissing(resolver: RemoteFileResolver, remoteFile: st
     if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
     resolver.invalidatePath(remoteFile);
     const observed = await resolver.inspect(remoteFile, { fallback: "always" });
-    if (observed.status !== "missing") return false;
+    if (observed.status !== "missing" || (requireVisibleParent && observed.parentStatus !== "visible")) return false;
   }
   return true;
 }
@@ -571,7 +577,16 @@ async function assertLocalUploadUnchanged(
   }
 }
 
-async function putAndVerifyLocalFile(
+// Only a failed PUT can trigger this fallback, never a failed preflight or verification.
+class CompatibleNameRetry extends UploadOperationError {}
+
+function putAndVerifyLocalFile(...args: Parameters<typeof transferLocalFile>) {
+  const [config, , , , remoteFile] = args;
+  return withUploadPath(config, remoteFile, () => transferLocalFile(...args));
+}
+
+async function transferLocalFile(
+  config: AppConfig,
   client: UploadClient,
   localRoot: string,
   localFile: string,
@@ -594,7 +609,18 @@ async function putAndVerifyLocalFile(
     }
     return { verificationStatus: "verified" as const, skippedUpload: true, putAccepted: false };
   }
+  const nativePut = config.uploadTransport === "openlist" ? await prepareOpenListUpload(config) : undefined;
   await beforePut?.();
+  if (nativePut) {
+    resolver.invalidatePath(remoteFile);
+    const parent = await resolver.inspect(remoteDirname(remoteFile));
+    if (parent.status !== "exists" || !parent.directory) {
+      throw new UploadPreflightConflictError("UPLOAD_PARENT_UNKNOWN", "无法确认上传目录，已停止写入");
+    }
+    if (await inspectExpectedRemoteFile(client, remoteFile, stat.size, resolver) !== "missing") {
+      throw new UploadPreflightConflictError("UPLOAD_CONDITIONAL_TARGET_APPEARED", "上传前出现同名文件，已停止写入");
+    }
+  }
   const putOnce = async (includeExtendedTimestamps: boolean) => {
     const opened = await openVerifiedLocalUpload(localRoot, localFile, stat.size);
     const hash = checkpoints?.contentRead ? crypto.createHash('md5') : undefined;
@@ -620,13 +646,13 @@ async function putAndVerifyLocalFile(
     const transferStream = uploadBandwidth.wrap(fingerprint || opened.stream);
     try {
       if (fingerprint) opened.stream.pipe(fingerprint);
-      const putAccepted = await client.putFileContents(remoteFile, transferStream, {
-        contentLength: false,
-        // The preflight is advisory; conditional PUT closes the race where
-        // another writer creates a different file before this request starts.
-        overwrite: false,
-        headers: buildUploadHeaders(localFile, opened.stat, includeExtendedTimestamps),
-      });
+      const putAccepted = nativePut
+        ? await nativePut(remoteFile, transferStream, buildUploadHeaders(localFile, opened.stat, false), opened.stat.mtimeMs)
+        : await client.putFileContents(remoteFile, transferStream, {
+          contentLength: false,
+          overwrite: false,
+          headers: buildUploadHeaders(localFile, opened.stat, includeExtendedTimestamps),
+        });
       if (putAccepted !== false) checkpoints?.putAccepted?.();
       return { putAccepted, openedStat: opened.stat };
     } finally {
@@ -665,6 +691,22 @@ async function putAndVerifyLocalFile(
   try {
     ({ putAccepted, openedStat } = await putOnce(includeExtendedTimestamps));
   } catch (error) {
+    if (nativePut) {
+      resolver.invalidatePath(remoteFile);
+      const failure = (await toUploadOperationError(error, remoteFile)).uploadFailure;
+      if (failure.remoteErrorCode === "EmojiArgumentError" && hasFourByteCharacters(path.posix.basename(remoteFile))
+        && await confirmRemoteMissing(resolver, remoteFile, true)) throw new CompatibleNameRetry(failure);
+      // A failed response can follow a successful cloud write. A visible file
+      // without a receipt still needs content proof before it can be adopted.
+      if (!failure.remoteErrorCode && (!failure.status || failure.status === 408 || failure.status >= 500)) {
+        const observed = await resolver.inspect(remoteFile, { fallback: "risk_only" });
+        if (observed.status === "exists") {
+          throw new UploadPreflightConflictError("UPLOAD_UNCONFIRMED_TARGET",
+            "OpenList 未确认上传，但远端已有同名文件，需核对内容后再继续");
+        }
+      }
+      throw new UploadOperationError({ ...failure, code: failure.code || "OPENLIST_PUT_FAILED" });
+    }
     const status = uploadStatus(error);
     if ([400, 405, 413, 422].includes(status)) await captureUploadResponseBody(error);
     if (isSingleFileSizeLimitError(error)) throw error;
@@ -681,13 +723,24 @@ async function putAndVerifyLocalFile(
       }
     } else if (status === 405) {
       return verify405(error);
+    } else if (status === 500 && hasFourByteCharacters(path.posix.basename(remoteFile))) {
+      const failure = (await toUploadOperationError(error, remoteFile)).uploadFailure;
+      // OpenList WebDAV can return the same 500 for a rejected name and a failed
+      // post-write lookup. Never send another copy on ambiguous remote evidence.
+      if (failure.category === "server" && failure.retryAfterMs === undefined
+        && (failure.remoteErrorCode === "EmojiArgumentError"
+          || (!failure.remoteErrorCode && /^Internal Server Error$/i.test(failure.summary.trim())))
+        && await confirmRemoteMissing(resolver, remoteFile, true)) {
+        throw new CompatibleNameRetry(failure);
+      }
+      throw new UploadOperationError(failure);
     } else {
       throw error;
     }
   }
 
   if (putAccepted === false) {
-    if (!allowExistingMatch) {
+    if (nativePut || !allowExistingMatch) {
       throw new UploadPreflightConflictError(
         "UPLOAD_CONDITIONAL_TARGET_APPEARED",
         "条件PUT发现远端目标已存在，系统没有把未知文件标记为本次上传成功",
@@ -736,12 +789,29 @@ function promoteProgressive405ToSessionFailure(error: UploadOperationError, comp
 }
 
 function shouldRetryWithCompatibilityName(error: UploadOperationError, fileName: string) {
+  if (error instanceof CompatibleNameRetry) return true;
   const status = error.uploadFailure.status;
   return error.uploadFailure.code !== REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE
+    && error.uploadFailure.code !== "OPENLIST_PUT_FAILED"
     && needsCompatibilityName(fileName)
     && error.uploadFailure.category === "deterministic"
     && status !== undefined
     && [400, 405, 422].includes(status);
+}
+
+async function chooseCompatibilityName(error: UploadOperationError, name: string, remotePath: string,
+  reserved: ReadonlySet<string>, resolver: RemoteFileResolver) {
+  if (!shouldRetryWithCompatibilityName(error, name)) return;
+  const candidate = buildCompatibilityUploadName(name, reserved);
+  if (!candidate) return;
+  const observed = await resolver.inspect(joinRemotePath(remotePath, candidate), { fallback: "always" });
+  if (observed.status === "missing") return candidate;
+  if (observed.status === "unknown") throw error;
+  const alternative = buildCompatibilityUploadName(name, new Set([...reserved, candidate]));
+  if (!alternative || (await resolver.inspect(joinRemotePath(remotePath, alternative), { fallback: "always" })).status !== "missing") {
+    throw new UploadPreflightConflictError("UPLOAD_UNKNOWN_SAME_SIZE_TARGET", "兼容文件名已被占用，未覆盖远端文件");
+  }
+  return alternative;
 }
 
 export interface UploadClient extends RemoteDirectoryClient {
@@ -800,6 +870,7 @@ async function uploadWithAListDirect(
   const profile = getRemoteBackendProfile(config);
   const resolver = createRemoteFileResolver(client, profile);
   const logger = options.log || logManager;
+  const transportLabel = config.uploadTransport === "openlist" ? "OpenList" : "WebDAV";
   const uploadedFiles: RemoteFileRecord[] = [];
   const qualityProfile = buildRemoteFileQualityProfile(config);
   const uploadStartLimiter = options.uploadStartLimiter || sharedUploadStartLimiter;
@@ -850,7 +921,7 @@ async function uploadWithAListDirect(
         type: "upload",
         level: "info",
         summary: "检测到完整旧归档，已保留旧版并跳过本次上传",
-        raw: `[WebDAV] Retained existing archive proof files=${groupDecision.proof.files.length} strength=${groupDecision.proofStrength}`,
+        raw: `[${transportLabel}] Retained existing archive proof files=${groupDecision.proof.files.length} strength=${groupDecision.proofStrength}`,
         simpleVisible: true,
       });
       return {
@@ -876,14 +947,14 @@ async function uploadWithAListDirect(
       const originalRemoteFile = entry.remoteFile;
       const stat = entry.stat;
       const sizeKB = (stat.size / 1024).toFixed(1);
-      console.log(`[WebDAV] Uploading ${entry.name} to ${redactRemotePathForDisplay(originalRemoteFile)} (${stat.size} bytes)`);
+      console.log(`[${transportLabel}] Uploading ${entry.name} to ${redactRemotePathForDisplay(originalRemoteFile)} (${stat.size} bytes)`);
       
       logger.push({
         timestamp: new Date().toISOString(),
         type: "upload",
         level: "info",
         summary: `正在上传: ${entry.name} (${sizeKB} KB) → ${remotePath}`,
-        raw: `[WebDAV] Uploading ${entry.name} to ${redactRemotePathForDisplay(originalRemoteFile)} (${stat.size} bytes)`,
+        raw: `[${transportLabel}] Uploading ${entry.name} to ${redactRemotePathForDisplay(originalRemoteFile)} (${stat.size} bytes)`,
         simpleVisible: true,
       });
 
@@ -892,6 +963,7 @@ async function uploadWithAListDirect(
       let transferResult: Awaited<ReturnType<typeof putAndVerifyLocalFile>>;
       try {
         transferResult = await putAndVerifyLocalFile(
+          config,
           client,
           localRoot,
           localFile,
@@ -905,19 +977,17 @@ async function uploadWithAListDirect(
         );
       } catch (error) {
         const uploadError = await toUploadOperationError(error, originalRemoteFile);
-        const compatibilityName = shouldRetryWithCompatibilityName(uploadError, entry.name)
-          ? buildCompatibilityUploadName(entry.name, reservedRemoteNames)
-          : undefined;
+        const compatibilityName = await chooseCompatibilityName(uploadError, entry.name, remotePath, reservedRemoteNames, resolver);
         if (!compatibilityName) {
           promoteProgressive405ToSessionFailure(uploadError, uploadedFiles.length, preparedEntries.length);
           const info = uploadError.uploadFailure;
-          console.error(`[WebDAV] Upload failed status=${info.status || "unknown"} category=${info.category} path=${redactRemotePathForDisplay(originalRemoteFile)}: ${info.summary}`);
+          console.error(`[${transportLabel}] Upload failed status=${info.status || "unknown"} category=${info.category} path=${redactRemotePathForDisplay(originalRemoteFile)}: ${info.summary}`);
           logger.push({
             timestamp: new Date().toISOString(),
             type: "upload",
             level: "error",
             summary: `上传失败: ${entry.name} - ${info.summary}`,
-            raw: `[WebDAV] Failed status=${info.status || "unknown"} category=${info.category} retryable=${info.retryable} path=${redactRemotePathForDisplay(originalRemoteFile)}: ${info.summary}`,
+            raw: `[${transportLabel}] Failed status=${info.status || "unknown"} category=${info.category} retryable=${info.retryable} path=${redactRemotePathForDisplay(originalRemoteFile)}: ${info.summary}`,
             simpleVisible: true,
           });
           throw uploadError;
@@ -925,17 +995,18 @@ async function uploadWithAListDirect(
 
         uploadedName = compatibilityName;
         uploadedRemoteFile = remotePath.replace(/\/$/, "") + "/" + compatibilityName;
-        console.warn(`[WebDAV] Retrying with compatible remote name ${entry.name} -> ${compatibilityName}`);
+        console.warn(`[${transportLabel}] Retrying with compatible remote name ${entry.name} -> ${compatibilityName}`);
         logger.push({
           timestamp: new Date().toISOString(),
           type: "upload",
           level: "warn",
           summary: `文件名兼容重试: ${entry.name} → ${compatibilityName}`,
-          raw: `[WebDAV] Retrying with compatible remote name ${entry.name} -> ${compatibilityName}`,
+          raw: `[${transportLabel}] Retrying with compatible remote name ${entry.name} -> ${compatibilityName}`,
           simpleVisible: true,
         });
         try {
           transferResult = await putAndVerifyLocalFile(
+            config,
             client,
             localRoot,
             localFile,
@@ -943,7 +1014,7 @@ async function uploadWithAListDirect(
             stat,
             options.verificationDelaysMs,
             beforePut,
-           uploadIntent !== "normal_backup",
+           false,
            resolver,
            profile,
           );
@@ -951,13 +1022,13 @@ async function uploadWithAListDirect(
           const finalError = await toUploadOperationError(compatibilityError, uploadedRemoteFile);
           promoteProgressive405ToSessionFailure(finalError, uploadedFiles.length, preparedEntries.length);
           const info = finalError.uploadFailure;
-          console.error(`[WebDAV] Compatible-name upload failed status=${info.status || "unknown"} category=${info.category} path=${redactRemotePathForDisplay(uploadedRemoteFile)}: ${info.summary}`);
+          console.error(`[${transportLabel}] Compatible-name upload failed status=${info.status || "unknown"} category=${info.category} path=${redactRemotePathForDisplay(uploadedRemoteFile)}: ${info.summary}`);
           logger.push({
             timestamp: new Date().toISOString(),
             type: "upload",
             level: "error",
             summary: `兼容文件名上传失败: ${compatibilityName} - ${info.summary}`,
-            raw: `[WebDAV] Compatible-name upload failed status=${info.status || "unknown"} category=${info.category} retryable=${info.retryable} path=${redactRemotePathForDisplay(uploadedRemoteFile)}: ${info.summary}`,
+            raw: `[${transportLabel}] Compatible-name upload failed status=${info.status || "unknown"} category=${info.category} retryable=${info.retryable} path=${redactRemotePathForDisplay(uploadedRemoteFile)}: ${info.summary}`,
             simpleVisible: true,
           });
           throw finalError;
@@ -976,8 +1047,8 @@ async function uploadWithAListDirect(
             ? `远端文件已存在，跳过重复上传: ${entry.name}`
             : (uploadedName === entry.name ? `上传完成: ${entry.name}` : `上传完成: ${entry.name}（远端 ${uploadedName}）`)),
         raw: awaitingVerification
-          ? `[WebDAV] PUT accepted; awaiting remote visibility for ${uploadedName}`
-          : `[WebDAV] Upload verified for ${entry.name} as ${uploadedName}${transferResult.skippedUpload ? " (preflight)" : ""}`,
+          ? `[${transportLabel}] PUT accepted; awaiting remote visibility for ${uploadedName}`
+          : `[${transportLabel}] Upload verified for ${entry.name} as ${uploadedName}${transferResult.skippedUpload ? " (preflight)" : ""}`,
         simpleVisible: true,
       });
 
@@ -1160,17 +1231,24 @@ async function uploadWithTransferSession(
     const finalFiles: RemoteFileRecord[] = [];
     const pendingChecks: UploadResult["pendingChecks"] = [];
     for (const file of recorded) {
-      const observed = await inspectPathForExpectedSize(client, file.finalPath, file.expectedSize, resolver);
-      assertSessionCurrent(session.id, session.generation);
-      if (observed.status === "exists" && !file.putAcceptedAt && !await confirmContent(file)) {
-        throw new UploadPreflightConflictError("UPLOAD_UNKNOWN_SAME_SIZE_TARGET", "远端同大小文件缺少本次PUT证明，不能确认上传成功");
+      let observed: Awaited<ReturnType<typeof inspectPathForExpectedSize>>;
+      try {
+        observed = await inspectPathForExpectedSize(client, file.finalPath, file.expectedSize, resolver);
+        if (observed.status === "exists" && !file.putAcceptedAt && !await confirmContent(file)) {
+          throw new UploadPreflightConflictError("UPLOAD_UNKNOWN_SAME_SIZE_TARGET", "远端同大小文件缺少本次PUT证明，不能确认上传成功");
+        }
+      } catch (error) {
+        assertSessionCurrent(session.id, session.generation);
+        throw await toUploadOperationError(error, file.finalPath);
       }
+      assertSessionCurrent(session.id, session.generation);
       const verified = observed.status === "exists";
       store.updateFile(session.id, file.relativePath, {
         status: verified ? "verified" : "awaiting_remote",
         verifiedAt: verified ? Date.now() : null,
         nextCheckAt: verified ? null : Date.now() + 2_000,
-        lastError: verified ? null : "等待远端确认，未重复上传",
+        lastError: verified ? null : file.putAcceptedAt ? "等待远端确认，未重复上传"
+          : file.lastError || "上传结果未确认，未重复上传",
       }, session.generation);
       finalFiles.push(transferFileRecord({ relativePath: file.relativePath, stat: { size: file.expectedSize }, sessionFile: store.getFile(session.id, file.relativePath, session.generation)! }, config, options.filenameMetadataByPath?.[file.relativePath], verified ? "verified" : "awaiting_verification"));
       if (!verified) pendingChecks.push({ remoteFile: file.finalPath, finalFile: file.finalPath, expectedSize: file.expectedSize, localRelativePath: file.relativePath });
@@ -1364,6 +1442,7 @@ async function uploadWithTransferSession(
       };
       try {
         transfer = await putAndVerifyLocalFile(
+          config,
           client,
           localRoot,
           entry.localFile,
@@ -1382,23 +1461,23 @@ async function uploadWithTransferSession(
         assertSessionCurrent(session.id, sessionGeneration);
         const uploadError = await toUploadOperationError(error, sessionFile.finalPath);
         assertSessionCurrent(session.id, sessionGeneration);
-        const compatibilityName = shouldRetryWithCompatibilityName(uploadError, sessionFile.name)
-          ? buildCompatibilityUploadName(sessionFile.name, reservedRemoteNames)
-          : undefined;
+        const compatibilityName = await chooseCompatibilityName(uploadError, sessionFile.name, session.remotePath, reservedRemoteNames, resolver);
         if (!compatibilityName) throw uploadError;
         const compatibilityPath = joinRemotePath(session.remotePath, compatibilityName);
-        await inspectPathForExpectedSize(client, compatibilityPath, entry.stat.size, resolver);
         assertSessionCurrent(session.id, sessionGeneration);
         store.updateFile(session.id, entry.relativePath, {
           name: compatibilityName,
           stagingPath: compatibilityPath,
           finalPath: compatibilityPath,
+          putAcceptedAt: null,
+          verifiedAt: null,
           status: "uploading",
         }, sessionGeneration);
         sessionFile = store.getFile(session.id, entry.relativePath, sessionGeneration)!;
         reservedRemoteNames.add(compatibilityName);
         try {
           transfer = await putAndVerifyLocalFile(
+            config,
             client,
             localRoot,
             entry.localFile,
@@ -1406,7 +1485,7 @@ async function uploadWithTransferSession(
             entry.stat,
             verificationDelays,
             beforeAuthorizedPut,
-           uploadIntent !== "normal_backup",
+           false,
            resolver,
            profile,
            checkpoints,

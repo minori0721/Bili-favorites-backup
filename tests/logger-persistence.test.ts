@@ -8,6 +8,44 @@ import { createTestDir, removeTestDir } from './helpers.js';
 
 const entry: LogEntry = { timestamp: '2026-10-03T00:00:00Z', type: 'system', level: 'info', summary: 'new event', raw: 'new event' };
 
+test('progress stays live while history samples per video, collapses stalls and retains important events', async () => {
+  const directory = await createTestDir('progress-log');
+  const file = path.join(directory, 'logs.json');
+  const logs = new LogManager(file);
+  let live = 0;
+  logs.on('log', () => live++);
+  try {
+    function push(second: number, bvid: string, raw: string, level: LogEntry['level'] = 'info') {
+      logs.push({ timestamp: new Date(second * 1000).toISOString(), type: 'download', level, bvid, raw, summary: raw });
+    }
+    for (let i = 0; i < 30; i++) {
+      push(i, 'A', `下载: ${i} MB/128 MB (${i}%) - 1 MB/s`);
+      push(i, 'B', '下载: 12 MB/128 MB (9.4%) - 0 bytes/s');
+    }
+    assert.equal(live, 60);
+    assert.equal(logs.getEntryCount(), 4);
+    logs.flush();
+    push(30, 'B', '下载: 12 MB/128 MB (9.4%) - 0 bytes/s');
+    assert.equal(logs.getEntryCount(), 4);
+    push(30, 'B', '下载: 13 MB/128 MB (10%) - 1 MB/s');
+    push(31, 'B', '下载: 13 MB/128 MB (10%) - 1 MB/s', 'warn');
+    push(31, 'B', '下载: 13 MB/128 MB (10%) - 1 MB/s', 'error');
+    push(31, 'B', '下载: 13 MB/128 MB (10%) - 1 MB/s 下载失败');
+    push(31, 'B', '开始下载P2视频');
+    assert.equal(logs.getEntryCount(), 9);
+    for (let i = 4; i <= 600; i++) push(i * 10, 'A', `下载: ${i} MB/1000 MB (50%) - 1 MB/s`);
+    assert.equal(logs.getEntryCount(), 500);
+    assert.equal(logs.getAll().filter(e => e.level !== 'info').length, 2);
+    for (let i = 0; i < 500; i++) logs.push(entry);
+    push(6000, 'C', '下载: 1 MB/100 MB (1%) - 1 MB/s');
+    assert.equal(logs.getAll().at(-1)?.bvid, 'C');
+    logs.clear();
+    push(6001, 'A', '下载: 601 MB/1000 MB (50%) - 1 MB/s');
+    await logs.close();
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).length, 1);
+  } finally { await logs.close(); await removeTestDir(directory); }
+});
+
 test('log read I/O failure cannot authorize overwriting existing history', async t => {
   const directory = await createTestDir('log-read-failure');
   const file = path.join(directory, 'logs.json');

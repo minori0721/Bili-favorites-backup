@@ -13,6 +13,16 @@ export function createCycleLogger(dependencies: {
     const durationMs = Math.max(0, dependencies.now() - Date.parse(stats.startedAt));
     const durationSec = (durationMs / 1000).toFixed(1);
 
+    if (stats.folderWarning && !stats.error) {
+      dependencies.push({
+        timestamp: new Date(dependencies.now()).toISOString(), type: 'system', level: 'warn',
+        summary: `${stats.folderWarning}。新增 ${stats.newItems} 个视频，入队 ${stats.queuedItems} 个任务。`,
+        raw: `[Scheduler] ${modeLabel} ${stats.folderWarning}, remoteChecked=${stats.remoteChecked}/${stats.remoteEligible}, remoteErrors=${stats.remoteErrors}, durationSec=${durationSec}`,
+        simpleVisible: true,
+      });
+      return;
+    }
+
     if (stats.trigger === 'reconcile' || stats.trigger === 'remote_reconcile') {
       const level = stats.error ? 'error' : 'info';
       dependencies.push({

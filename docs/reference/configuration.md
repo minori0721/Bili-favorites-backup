@@ -30,6 +30,7 @@
 | 用户名 | `admin` | AList/OpenList WebDAV账号 |
 | 密码 | 空 | 保存后不在日志输出 |
 | 目标目录 | `/bili-backup/videos` | 必须以`/`开头；已有归档时修改请使用“迁移归档路径” |
+| 上传方式（仅开发版） | WebDAV | `uploadTransport` 可选 `webdav` 或 `openlist`。使用 [OpenList 原生同步上传](../alist/openlist) 时仍需 WebDAV 权限 |
 | 目录布局 | 用户名/收藏夹/视频 | 也可选收藏夹/视频、仅视频 |
 | 归档播放传输方式 | 优先网盘直连 | 可改为始终由BFB代理；直连失败会自动回退代理 |
 | 远端核验并发 | 3 | 1至100 |

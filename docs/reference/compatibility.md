@@ -9,12 +9,12 @@
 | FFmpeg | 固定Linux x64静态构建 | 镜像内同时提供ffprobe |
 | aria2 | 镜像内安装 | 断点续传始终启用 |
 | AList | Compose固定`v3.61.0` | 内置服务仍是 AList；外接实例不会自动升级，路径迁移依赖 WebDAV COPY |
-| OpenList | 外接 WebDAV | 使用 OpenList 自己的镜像和数据目录；版本与挂载驱动由用户维护，路径迁移依赖 WebDAV COPY |
+| OpenList | WebDAV，可选[原生同步上传](../alist/openlist)（仅开发版） | 使用 OpenList 自己的镜像和数据目录；版本与挂载驱动由用户维护，路径迁移依赖 WebDAV COPY |
 | 归档播放器 | MP4、M4V、WebM | 只播放远端已验证文件，不转码；编码兼容性取决于浏览器和设备 |
 
 ## AList / OpenList WebDAV
 
-BFB通过标准 WebDAV 接入 AList、OpenList 和其他兼容服务。普通新归档需要读取目录、MKCOL、PUT 和准确文件大小，清理需要 DELETE；播放需要 GET/Range，画质替换与路径迁移所需的方法见下表。首次接入或升级存储服务后，按[检查清单](../alist/upgrade)用测试文件确认这些操作。
+BFB通过标准 WebDAV 接入 AList、OpenList 和其他兼容服务。默认上传方式需要读取目录、MKCOL、PUT 和准确文件大小，清理需要 DELETE；播放需要 GET/Range，画质替换与路径迁移所需的方法见下表。首次接入或升级存储服务后，按[检查清单](../alist/upgrade)用测试文件确认这些操作。
 
 | WebDAV动作 | BFB用途 | 兼容边界 |
 | --- | --- | --- |

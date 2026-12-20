@@ -6,6 +6,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createClient } from 'webdav';
 import { ByteRateLimiter } from '../src/byte-rate-limiter.js';
+import { classifyDownloadRecoveryFailure } from '../src/download-recovery.js';
 import { ManagedAria2 } from '../src/managed-aria2.js';
 import { decodeStoredConfig, normalizeLoadedConfig, validateConfig } from '../src/config.js';
 import { createTestDir, removeTestDir } from './helpers.js';
@@ -115,6 +116,8 @@ test('managed download sessions share one engine and cancel only their own task 
     if (process.platform !== 'win32') assert.equal((await fs.stat(sessions[0].configPath)).mode & 0o777, 0o600);
     for (const item of [one, two]) await rpc('aria2.addUri', ['http://127.0.0.1/file'], { gid: item.gidPrefix + '0001' });
     assert.equal(await sessions[0].progressBytes(), 1234); assert.equal(await sessions[1].progressBytes(), 1234);
+    assert.equal(sessions[0].activeTransfer?.(), one.gidPrefix + '0001');
+    assert.equal(sessions[1].activeTransfer?.(), two.gidPrefix + '0001');
     manager.setBytesPerSecond(32000);
     const third = await manager.acquire();
     assert.equal((await rpc('aria2.getGlobalOption')).result['max-overall-download-limit'], '32000');
@@ -161,6 +164,36 @@ test('failed engine startup is observable and temporary resources do not remain'
   const manager = new ManagedAria2({ command: path.join(root, 'missing-aria2'), temporaryRoot: root });
   try { await assert.rejects(manager.acquire(), /Cannot start/); assert.deepEqual(await fs.readdir(root), []); }
   finally { await manager.close(); await removeTestDir(root); }
+});
+
+test('a stalled managed transfer exits and releases its own transport', { timeout: 20000 }, async t => {
+  const root = await createTestDir('download-transport-stall');
+  const script = path.join(root, 'bbdown.mjs');
+  await fs.writeFile(script, "process.on('SIGTERM', () => {}); console.log('BFB_SIGNAL:PLAYURL_READY:WEB'); setTimeout(() => process.exit(99), 12000);");
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  let ready!: () => void;
+  const started = new Promise<void>(resolve => { ready = resolve; });
+  let releases = 0;
+  const transport: DownloadTransport = {
+    configPath: path.join(root, 'private.json'), progressBytes: async () => 0,
+    activeTransfer: () => 'gid1', minimumProgressRate: () => 10240, progressWindowMs: () => 600000,
+    release: async () => { releases++; },
+  };
+  const result = downloadWithBBDown('BVSTALL', { SESSDATA: 'test', bili_jct: 'test', DedeUserID: '778' }, testConfig(), {
+    downloadDir: path.join(root, 'video'), command: process.execPath, commandArgsPrefix: [script],
+    acquireTransport: async () => transport, onApiReady: ready,
+    pageSnapshot: { access: { classification: 'normal', source: 'view' }, available: true, pages: [{ index: 1, cid: 1, title: 'One', duration: 2 }] },
+  }).then(() => null, error => error);
+  try {
+    await Promise.race([started, result]);
+    for (let i = 0; i < 5; i++) {
+      t.mock.timers.tick(60000);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.match(String(await result), /连续 5 分钟没有进度/);
+    assert.equal(classifyDownloadRecoveryFailure(await result).category, 'transient');
+    assert.equal(releases, 1);
+  } finally { t.mock.timers.reset(); await result; await removeTestDir(root); }
 });
 
 test('account cancellation waits for shared transport cleanup after BBDown exits', { timeout: 10000 }, async () => {

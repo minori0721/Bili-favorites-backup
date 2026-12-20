@@ -49,6 +49,7 @@ export interface SyncCycleStats {
   remoteMissingUnavailable: number;
   requeuedFromRemoteMissing: number;
   remoteErrors: number;
+  folderWarning?: string;
   error?: string;
 }
 
@@ -164,7 +165,12 @@ export function createSyncRuntime(dependencies: SyncRuntimeDependencies): SyncWo
       if (!options.skipFavoriteScan) {
         dependencies.recoverStaleActiveBackups();
         cycle.queuedItems += dependencies.requeueRetryPendingBeforeScan();
-        await workflow.run(manual, options.forceFullFavoriteScan === true);
+        const { completed, failed, skipped } = await workflow.run(manual, options.forceFullFavoriteScan === true);
+        if (failed || skipped) {
+          const counts = [`${completed} 个完成`, failed && `${failed} 个失败`, skipped && `${skipped} 个因账号冷却跳过`];
+          cycle.folderWarning = `本轮收藏夹扫描未全部完成，${counts.filter(Boolean).join('，')}`;
+          lastError = cycle.folderWarning;
+        }
       }
       if(trigger!=='remote_reconcile') await dependencies.scanSubscriptions?.({
         force:manual,

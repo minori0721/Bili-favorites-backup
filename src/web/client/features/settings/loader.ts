@@ -49,6 +49,7 @@ export function createSettingsLoader(dependencies: {
             field('pollInterval').value = String(d.pollIntervalMinutes ?? '');
             field('delaySeconds').value = String(d.perVideoDelaySeconds ?? '');
             field('uploadLayout').value = String(d.uploadLayout ?? '');
+            field('uploadTransport').value = d.uploadTransport;
             field('alistUrl').value = String(d.alistUrl || '');
             field('alistBrowserUrl').value = String(d.alistBrowserUrl || '');
             field('alistUsername').value = String(d.alistUsername || '');

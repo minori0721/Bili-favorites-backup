@@ -19,6 +19,18 @@ export function createRecoveryAutomation(deps: RecoveryAutomationDependencies) {
   let startup: ReturnType<typeof setTimeout> | undefined;
   let pending: Promise<void> | undefined;
   let epoch = 0;
+  const deferred = new Map<string, { until: number; updatedAt: number }>();
+  async function recoverOne(job: { id: string; kind: string }) {
+    try {
+      if (job.kind === 'download') deps.resumeDownload(job.id);
+      else await deps.assess(job.id);
+      return { ok: true } as const;
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && /^SQLITE_(IOERR|FULL|CORRUPT|NOTADB|READONLY|CANTOPEN|BUSY|LOCKED|NOMEM|PROTOCOL|SCHEMA|MISUSE)/.test(String(error.code))) throw error;
+      return { ok: false, error } as const;
+    }
+  }
+
   function run() {
     if (pending) return pending;
     if (!deps.canRun()) return Promise.resolve();
@@ -29,11 +41,29 @@ export function createRecoveryAutomation(deps: RecoveryAutomationDependencies) {
     pending = Promise.resolve().then(async () => {
       if (!active()) return;
       deps.refreshProjection();
-      const jobs = deps.jobs.listDueManualRecovery(['upload', 'history_upload', 'download'], deps.now(), 25);
+      const now = deps.now();
+      // Read past failed rows so a full page of failures cannot starve later work.
+      const jobs = deps.jobs.listDueManualRecovery(['upload', 'history_upload', 'download'], now, 25 + deferred.size);
+      const due = new Set(jobs.map(job => job.id));
+      for (const id of deferred.keys()) if (!due.has(id)) deferred.delete(id);
+      // Preserve priority among fresh jobs, then retry the oldest failures first.
+      const retryAt = (job: typeof jobs[number]) => {
+        const item = deferred.get(job.id);
+        return item?.updatedAt === job.updatedAt ? item.until : 0;
+      };
+      jobs.sort((a, b) => retryAt(a) - retryAt(b));
+      let processed = 0;
       for (const job of jobs) {
+        if (!active() || processed === 25) break;
+        if (retryAt(job) > now) break;
+        deferred.delete(job.id);
+        processed++;
+        const result = await recoverOne(job);
+        if (result.ok) continue;
         if (!active()) break;
-        if (job.kind === 'download') { deps.resumeDownload(job.id); continue; }
-        await deps.assess(job.id);
+        deferred.set(job.id, { updatedAt: job.updatedAt, until: deps.now() + 2 * RECOVERY_AUTOMATION_INTERVAL_MS });
+        const { error } = result;
+        deps.reportError(new Error(`${job.kind} ${job.id}: ${error instanceof Error ? error.message : String(error)}`));
       }
     }).finally(() => { pending = undefined; });
     return pending;
@@ -54,6 +84,7 @@ export function createRecoveryAutomation(deps: RecoveryAutomationDependencies) {
     },
     stop() {
       epoch++;
+      deferred.clear();
       if (timer) clearInterval(timer);
       if (startup) clearTimeout(startup);
       timer = undefined;

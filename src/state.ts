@@ -2061,17 +2061,18 @@ export class StateManager {
     return rows;
   }
 
-  markUploadFileVerified(bvid: string, userId: string, mediaId: number, remoteFile: string) {
+  markUploadFileVerified(bvid: string, userId: string, mediaId: number, remoteFile: string, options?: { partOnly: boolean }) {
     const entry = this.state.videos?.[bvid];
     const relation = this.getRelation(userId, mediaId, bvid);
     if (!entry || !relation?.remoteFiles?.length) return false;
     const file = relation.remoteFiles.find((candidate) => candidate.path === remoteFile);
-    if (!file) return false;
+    if (!file || (options?.partOnly && file.verificationStatus !== "awaiting_verification")) return false;
     file.verificationStatus = "verified";
     file.nextVerifyAt = undefined;
     file.lastError = undefined;
     file.verifyAttempts = Number(file.verifyAttempts || 0) + 1;
-    const allVerified = relation.remoteFiles.every((candidate) => candidate.verificationStatus !== "awaiting_verification" && candidate.verificationStatus !== "failed");
+    // A partial session cannot finalize the archive or authorize cleanup.
+    const allVerified = !options?.partOnly && relation.remoteFiles.every((candidate) => candidate.verificationStatus !== "awaiting_verification" && candidate.verificationStatus !== "failed");
     if (allVerified) {
       const verifiedFiles = relation.remoteFiles.map((candidate) => ({
         ...candidate,

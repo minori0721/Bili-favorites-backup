@@ -40,6 +40,7 @@ export function createSettingsSaver(dependencies: {
             pollIntervalMinutes: Number(field('pollInterval').value),
             perVideoDelaySeconds: Number(field('delaySeconds').value),
             uploadLayout: field('uploadLayout').value,
+            uploadTransport: field('uploadTransport').value,
             alistUrl: field('alistUrl').value.trim() || 'http://alist:5244',
             alistBrowserUrl: field('alistBrowserUrl').value.trim(),
             alistUsername: field('alistUsername').value.trim(),

@@ -21,6 +21,14 @@ function cycle(overrides: Partial<SyncCycleStats> = {}): SyncCycleStats {
   };
 }
 
+test('partial scans produce a visible warning even with no newly discovered items', () => {
+  const entries: LogEntry[] = [];
+  const logger = createCycleLogger({ now: () => 3000, push: entry => entries.push(entry) });
+  for (const trigger of ['auto', 'manual', 'reconcile'] as const) logger.log(cycle({ trigger, folderWarning: '1 个失败' }));
+  assert.equal(entries.length, 3);
+  assert.ok(entries.every(entry => entry.level === 'warn' && entry.simpleVisible && entry.summary.includes('1 个失败')));
+});
+
 test('cycle logger preserves no-new, reconcile and error summaries', () => {
   const entries: LogEntry[] = [];
   const logger = createCycleLogger({ now: () => 3_000, push: entry => { entries.push(entry); } });

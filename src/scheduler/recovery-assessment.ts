@@ -502,7 +502,7 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
         const parentVisible = results.length > 0
           && results.every((item) => item.status === "missing" && item.parentStatus === "visible");
         const uploadAttempts = Math.max(...local.files.map((file) => Number(file.attempts || 0)), 0);
-        const priorWriteEvidence = previous?.kind === "remote_write_rejected"
+        const priorWriteEvidence = previous?.writeEvidence === "target_missing_parent_visible"
           || (payload.remoteWriteEvidence === "target_missing_parent_visible");
         if (local.status === "available" && parentVisible && (priorWriteEvidence || uploadAttempts >= 2)) {
           const writeEvidence = priorWriteEvidence
@@ -514,7 +514,7 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
             ...recordRemoteVisibilityObservation(previous, deps.now()),
             localStatus: local.status,
             remoteStatus: "missing",
-            writeStatus: previous?.writeStatus || Number(payload.remoteWriteStatus) || (priorWriteEvidence ? 405 : undefined),
+            writeStatus: Number(payload.remoteWriteStatus) || previous?.writeStatus,
             writeEvidence,
             uploadAttempts,
             summary: priorWriteEvidence

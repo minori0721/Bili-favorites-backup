@@ -4,6 +4,8 @@
 
 ## 未发布（dev）
 
+- 新增可选的 [OpenList 原生同步上传](../alist/openlist)，默认仍使用 WebDAV。
+- 改善收藏夹同步、下载停滞检测和异常任务恢复，减少重复进度日志。
 - 正式发布后，开发版本进入下一目标版本的 `-dev` 周期，同一周期按提交区分构建。[开发预览](https://github.com/minori0721/Bili-favorites-backup/releases/tag/dev-preview)在 dev 镜像验收并发布后更新，列出对应提交、固定镜像摘要与升级提醒；正式 Latest 和稳定版更新检查保持独立。
 
 ## v2.7.3

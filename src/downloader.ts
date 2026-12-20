@@ -1100,16 +1100,20 @@ function redactSensitiveOutput(value: string, sensitiveValues: string[]) {
   return sanitizeDownloadDiagnosticText(value, sensitiveValues);
 }
 
+function aria2FailureReason(text: string): Aria2TrackRecoveryIssue["reason"] | null {
+  if (/(?:^\s*|\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s*code)?|response(?:\s*code)?|code)\s*[:=]?\s*)416\b|range\s+not\s+satisfiable|cannot\s+resume|resume\s+(?:is\s+)?not\s+supported/im.test(text)) {
+    return "range";
+  } else if (/length\s+(?:changed|mismatch|different)|size\s+mismatch|remote\s+file\s+size\s+changed/i.test(text)) {
+    return "length";
+  } else if (/(?:control|\.aria2)\s+file.*(?:corrupt|invalid|damaged)|(?:corrupt|invalid|damaged).*(?:control|\.aria2)\s+file/i.test(text)) {
+    return "control";
+  }
+  return null;
+}
+
 export function detectAria2TrackRecoveryIssue(output: string): Aria2TrackRecoveryIssue | null {
   const text = String(output || "");
-  let reason: Aria2TrackRecoveryIssue["reason"] | null = null;
-  if (/\b416\b|range\s+not\s+satisfiable|cannot\s+resume|resume\s+(?:is\s+)?not\s+supported/i.test(text)) {
-    reason = "range";
-  } else if (/length\s+(?:changed|mismatch|different)|size\s+mismatch|remote\s+file\s+size\s+changed/i.test(text)) {
-    reason = "length";
-  } else if (/(?:control|\.aria2)\s+file.*(?:corrupt|invalid|damaged)|(?:corrupt|invalid|damaged).*(?:control|\.aria2)\s+file/i.test(text)) {
-    reason = "control";
-  }
+  const reason = aria2FailureReason(text);
   if (!reason) return null;
   let pageIndex = 0;
   let track: Aria2TrackRecoveryIssue["track"] | undefined;
@@ -1120,8 +1124,7 @@ export function detectAria2TrackRecoveryIssue(output: string): Aria2TrackRecover
   return pageIndex > 0 && track ? { pageIndex, track, reason } : null;
 }
 
-function attachAria2RecoveryIssue(error: Error, output: string) {
-  const issue = detectAria2TrackRecoveryIssue(output);
+function attachAria2RecoveryIssue(error: Error, issue: Aria2TrackRecoveryIssue | null) {
   if (issue) withDownloadErrorMetadata(error, { aria2RecoveryIssue: issue });
   return error;
 }
@@ -1218,6 +1221,51 @@ export function classifyBBDownFailure(output: string): {
     }
   }
   return null;
+}
+
+const OUTPUT_LIMIT = 64 * 1024;
+type OutputChannel = "stdout" | "stderr";
+
+/** Classify complete lines before trimming diagnostic history. */
+export function createDownloadDiagnostics() {
+  const tails = { stdout: "", stderr: "" };
+  let firstStderr = "";
+  const failures: Partial<Record<OutputChannel, ReturnType<typeof classifyBBDownFailure>>> = {};
+  const interactive: Partial<Record<OutputChannel, string>> = {};
+  let filenameError: string | undefined;
+  let track: Pick<Aria2TrackRecoveryIssue, "pageIndex" | "track"> | undefined;
+  let issue: Aria2TrackRecoveryIssue | null = null;
+  let pendingReason: Aria2TrackRecoveryIssue["reason"] | null = null;
+  function record(channel: OutputChannel, line: string) {
+    if (!line) return;
+    if (channel === "stderr" && !firstStderr) firstStderr = line.slice(0, 1000);
+    tails[channel] += line + "\n";
+    if (tails[channel].length > OUTPUT_LIMIT) tails[channel] = tails[channel].slice(-OUTPUT_LIMIT / 2);
+    if (!filenameError && isFilenameTooLongError(line)) filenameError = line.slice(0, 1000);
+    if (line.includes("BFB_SIGNAL:INTERACTIVE_")) interactive[channel] ??= interactiveFailureSummary(line);
+    if (!failures[channel]) {
+      const failure = classifyBBDownFailure(line);
+      if (failure) failures[channel] = { ...failure, line: failure.line.slice(0, 4000) };
+    }
+    if (!issue) {
+      const match = /(?:开始下载|download(?:ing)?)\s*P(\d+)\s*(视频|音频|video|audio)/i.exec(line);
+      if (match && Number(match[1]) > 0) track = { pageIndex: Number(match[1]), track: /音频|audio/i.test(match[2]) ? "audio" : "video" };
+      pendingReason ??= aria2FailureReason(line);
+      if (track && pendingReason) issue = { ...track, reason: pendingReason };
+    }
+  }
+  return {
+    record, tail: (channel: OutputChannel) => tails[channel],
+    detail() {
+      const tail = (tails.stderr || tails.stdout).slice(-4000);
+      return firstStderr && !tail.includes(firstStderr) ? firstStderr + "\n" + tail.slice(-2999) : tail;
+    },
+    filenameError: () => filenameError, issue: () => issue,
+    failure(): ReturnType<typeof classifyBBDownFailure> {
+      const line = interactive.stdout || interactive.stderr;
+      return line ? { line, category: "tool", deferToNextCycle: false } : failures.stdout || failures.stderr || null;
+    },
+  };
 }
 
 async function runDebugProbe(
@@ -1347,17 +1395,15 @@ function runDownloadCommand(
     child.stderr.setEncoding("utf8");
     const commandStartedAt = Date.now();
     let watchdogTimer: NodeJS.Timeout | null = null;
-    let killedByWatchdog = false;
     let settled = false;
-    let stderr = "";
-    let stdoutAll = "";
+    const diagnostics = createDownloadDiagnostics();
     let stdoutPending = "";
     let stderrPending = "";
     let riskSignalSeen = false;
     let appNoVideoInfoSeen = false;
     let readySignalSeen = false;
-    let strictSelectionError: Error | null = null;
-    let strictStopForceTimer: NodeJS.Timeout | null = null;
+    let stopError: Error | null = null;
+    let forceTimer: NodeJS.Timeout | null = null;
     const selectionTracker = createBBDownSelectionTracker(options.defaultPageIndex);
 
     const rawSimpleHiddenPatterns = [
@@ -1402,29 +1448,29 @@ function runDownloadCommand(
       }
     };
 
-    const cleanupStrictStopTimer = () => {
-      if (strictStopForceTimer) {
-        clearTimeout(strictStopForceTimer);
-        strictStopForceTimer = null;
+    const cleanupStopTimer = () => {
+      if (forceTimer) {
+        clearTimeout(forceTimer);
+        forceTimer = null;
       }
     };
 
-    const stopForStrictSelection = (error: Error) => {
-      if (settled || strictSelectionError) return;
-      strictSelectionError = error;
+    const stopDownload = (error: Error) => {
+      if (settled || stopError) return;
+      stopError = error;
       cleanupWatchdog();
       void terminateDownloadProcessTree(child, false);
-      strictStopForceTimer = setTimeout(() => {
+      forceTimer = setTimeout(() => {
         if (activeDownloadChildren.has(child)) void terminateDownloadProcessTree(child, true);
       }, 5_000);
-      strictStopForceTimer.unref?.();
+      forceTimer.unref?.();
     };
 
     const rejectOnce = (error: Error) => {
       if (settled) return;
       settled = true;
       cleanupWatchdog();
-      cleanupStrictStopTimer();
+      cleanupStopTimer();
       reject(error);
     };
 
@@ -1432,27 +1478,29 @@ function runDownloadCommand(
       if (settled) return;
       settled = true;
       cleanupWatchdog();
-      cleanupStrictStopTimer();
+      cleanupStopTimer();
       resolve();
     };
 
     const progressSampler = createDownloadProgressSampler({
       readSize: () => transport ? transport.progressBytes() : readDownloadDirectorySize(cwd),
+      activeTransfer: transport?.activeTransfer,
       minimumBytesPerSecond: transport?.minimumProgressRate,
       windowMs: transport?.progressWindowMs,
       now: Date.now, startedAt: commandStartedAt,
       onSamplingFailure: error => console.warn(`[Download] progress sampling failed: ${safeErrorSummary(error)}`),
-      onLowSpeed: ({ bytesPerSecond, seconds, runtimeMs }) => {
-        if (settled || strictSelectionError) return;
-        killedByWatchdog = true;
-        cleanupWatchdog();
+      onLowSpeed: ({ bytesPerSecond, seconds, runtimeMs, stalled }) => {
+        if (settled || stopError) return;
+        const message = stalled ? "下载传输连续 5 分钟没有进度" : "下载长时间低速或没有进度";
         logManager.push({
           timestamp: new Date().toISOString(), type: "download", level: "warn",
-          summary: `下载低速卡住，已自动重试 ${bvid}`,
+          summary: `${message}，正在停止本次下载 ${bvid}`,
           raw: `Low speed watchdog: ${(bytesPerSecond / 1024).toFixed(2)}KB/s for ${Math.round(seconds)}s after ${Math.round(runtimeMs / 1000)}s`,
           bvid, simpleVisible: true, debugVisible: true,
         });
-        void terminateDownloadProcessTree(child, false);
+        stopDownload(withDownloadErrorMetadata(new Error(`${message}，自动重试`), {
+          downloadFailureCategory: "transient",
+        }));
       },
     });
 
@@ -1486,7 +1534,7 @@ function runDownloadCommand(
     };
 
     const flushStdoutBuffer = (force = false) => {
-      if (settled || strictSelectionError) {
+      if (settled || stopError) {
         stdoutPending = "";
         return;
       }
@@ -1495,6 +1543,10 @@ function runDownloadCommand(
       const lines = normalized.split("\n");
       if (!force) {
         stdoutPending = lines.pop() || "";
+        if (stdoutPending.length > OUTPUT_LIMIT) {
+          diagnostics.record("stdout", stdoutPending);
+          stdoutPending = stdoutPending.slice(-OUTPUT_LIMIT / 2);
+        }
       } else {
         stdoutPending = "";
       }
@@ -1506,6 +1558,7 @@ function runDownloadCommand(
       const visibleLines = lines.filter((line) => !consumeSignal(line));
       if (visibleLines.length === 0) return;
       for (const line of visibleLines) {
+        diagnostics.record("stdout", line);
         const observation = selectionTracker.consumeWithDiagnostics(line);
         if (!observation) continue;
         options.onSelectedStream?.(observation.selection);
@@ -1522,7 +1575,7 @@ function runDownloadCommand(
             unknownFiles: [],
             summary: `请求 ${options.strictEncoding}，BBDown已选择 ${actual}；下载已停止，未上传候选，也未执行归档替换。`,
           }, "selected_stream");
-          stopForStrictSelection(error);
+          stopDownload(error);
           return;
         }
         const actualQuality = normalizeBilibiliQualityLabel(observation.selection.bilibiliQuality);
@@ -1539,13 +1592,12 @@ function runDownloadCommand(
             unknownFiles: [],
             summary: `请求 ${requestedQuality}，BBDown已选择 ${actualQuality}；下载已停止，未上传候选，也未执行归档替换。`,
           }, "selected_stream");
-          stopForStrictSelection(error);
+          stopDownload(error);
           return;
         }
       }
       if (settled) return;
       const visibleText = visibleLines.join("\n");
-      stdoutAll += `${visibleText}\n`;
       process.stdout.write(`${visibleText}\n`);
       const parsed = parseBBDownOutput(visibleText, bvid);
       for (const entry of parsed.entries) {
@@ -1568,7 +1620,7 @@ function runDownloadCommand(
     };
 
     const flushStderrBuffer = (force = false) => {
-      if (settled || strictSelectionError) {
+      if (settled || stopError) {
         stderrPending = "";
         return;
       }
@@ -1576,6 +1628,10 @@ function runDownloadCommand(
       const lines = normalized.split("\n");
       if (!force) {
         stderrPending = lines.pop() || "";
+        if (stderrPending.length > OUTPUT_LIMIT) {
+          diagnostics.record("stderr", stderrPending);
+          stderrPending = stderrPending.slice(-OUTPUT_LIMIT / 2);
+        }
       } else {
         stderrPending = "";
       }
@@ -1583,7 +1639,7 @@ function runDownloadCommand(
         if (consumeSignal(rawLine)) continue;
         const line = rawLine.trim();
         if (!line) continue;
-        stderr += `${line}\n`;
+        diagnostics.record("stderr", line);
         process.stderr.write(`${line}\n`);
         logManager.push({
           timestamp: new Date().toISOString(),
@@ -1612,7 +1668,7 @@ function runDownloadCommand(
 
     child.on("error", (error) => {
       activeDownloadChildren.delete(child);
-      rejectOnce(strictSelectionError || error);
+      rejectOnce(stopError || error);
     });
 
     child.on("close", (code) => {
@@ -1620,15 +1676,10 @@ function runDownloadCommand(
       flushStdoutBuffer(true);
       flushStderrBuffer(true);
       cleanupWatchdog();
-      if (strictSelectionError) {
-        rejectOnce(strictSelectionError);
+      if (stopError) {
+        rejectOnce(stopError);
         return;
       }
-      if (killedByWatchdog) {
-        rejectOnce(new Error("下载运行超过30分钟且最近10分钟平均速度低于10KB/s，自动重试"));
-        return;
-      }
-      const combinedOutput = `${stdoutAll}\n${stderr}`;
       if (riskSignalSeen) {
         const err = withDownloadErrorMetadata(new Error("B站播放接口触发风控，下载将在冷却后自动恢复"), {
           biliRiskControl: true,
@@ -1648,8 +1699,9 @@ function runDownloadCommand(
         rejectOnce(err);
         return;
       }
-      if (isFilenameTooLongError(combinedOutput) || isFilenameTooLongError(stderr)) {
-        const err = new Error(`BBDown output filename too long: ${sanitizeDownloadDiagnosticText(combinedOutput || stderr || "unknown error").slice(0, 1000)}`);
+      const filenameError = diagnostics.filenameError();
+      if (filenameError) {
+        const err = new Error(`BBDown output filename too long: ${sanitizeDownloadDiagnosticText(filenameError)}`);
         withDownloadErrorMetadata(err, {
           filenameTooLong: true,
           downloadFailureCategory: "tool",
@@ -1658,10 +1710,10 @@ function runDownloadCommand(
         return;
       }
 
-      const failure = classifyBBDownFailure(combinedOutput);
+      const failure = diagnostics.failure();
       if (failure) {
         const finalizeFailure = (finalLine: string) => {
-          const err = attachAria2RecoveryIssue(new Error(`BBDown reported failure: ${finalLine}`), combinedOutput);
+          const err = attachAria2RecoveryIssue(new Error(`BBDown reported failure: ${finalLine}`), diagnostics.issue());
           const permanent = failure.category === "source_unavailable";
           withDownloadErrorMetadata(err, {
             permanent,
@@ -1714,34 +1766,8 @@ function runDownloadCommand(
         return;
       }
 
-      const errMsg = sanitizeDownloadDiagnosticText(stderr || combinedOutput || `Command failed with code ${code}`).slice(0, 4000);
-      const nonZeroFailure = classifyBBDownFailure(combinedOutput);
-      if (nonZeroFailure?.category === "source_unavailable") {
-        const err = attachAria2RecoveryIssue(new Error(`视频不可用（已删除、下架或不可见）: ${errMsg}`), combinedOutput);
-        withDownloadErrorMetadata(err, {
-          permanent: true,
-          code: "BILI_VIDEO_UNAVAILABLE",
-          downloadFailureCategory: "source_unavailable",
-        });
-        rejectOnce(err);
-        return;
-      }
-      if (nonZeroFailure?.deferToNextCycle) {
-        const err = attachAria2RecoveryIssue(new Error(`BBDown reported failure: ${nonZeroFailure.line}`), combinedOutput);
-        withDownloadErrorMetadata(err, {
-          deferToNextCycle: true,
-          downloadFailureCategory: "transient",
-        });
-        rejectOnce(err);
-        return;
-      }
-      if (nonZeroFailure?.category === "tool") {
-        const err = attachAria2RecoveryIssue(new Error(`BBDown reported failure: ${nonZeroFailure.line}`), combinedOutput);
-        withDownloadErrorMetadata(err, { downloadFailureCategory: "tool" });
-        rejectOnce(err);
-        return;
-      }
-      rejectOnce(attachAria2RecoveryIssue(new Error(errMsg), combinedOutput));
+      const detail = diagnostics.detail() || `Command failed with code ${code}`;
+      rejectOnce(attachAria2RecoveryIssue(new Error(sanitizeDownloadDiagnosticText(detail).slice(-4000)), diagnostics.issue()));
     });
   });
 }

@@ -26,6 +26,69 @@ function sharedRefresh(accounts: UserStore, refresh: typeof import('../../src/bi
 
 const item = { bvid: 'BVSCAN', title: 'Fixture', upperName: 'Fixture', cover: 'https://example.test/cover.jpg' };
 
+function paginationFixture(total: number) {
+  const state = new StateManager({ dbPath: ':memory:', statePath: ':memory:' });
+  const pages: number[] = [];
+  const data = Array.from({ length: total }, (_, i) => ({ ...item, bvid: 'BVTEST' + i }));
+  const source = { total: total as number | undefined, stop: false, duplicate: false, change: false };
+  const scan = createFavoriteScan({
+    state, users: memoryUsers([user]), deletions: { folder: () => false, source: () => false },
+    now: Date.now, random: () => 0, sleep: async () => {}, generation: () => 0, canRun: () => true,
+    listPage: async (_, _id, page = 1, pageSize = 20) => {
+      pages.push(page);
+      if (page > Math.max(1, Math.ceil(data.length / pageSize))) throw new Error('past last page');
+      const items = data.slice((page - 1) * pageSize, page * pageSize);
+      if (source.duplicate && page === 2) items[0] = data[0];
+      return { items, page, pageSize, total: source.change && page === 2 ? total + 1 : source.total,
+        hasMore: !source.stop && page * pageSize < data.length };
+    },
+    refreshAccount: async () => { throw new Error('unused'); }, resolveSelfVisible: async (_, _uid, value) => value,
+    cacheCover() {}, progress() {}, recordCount() {}, probe() {}, enqueue: () => false,
+  });
+  const workflow = createSyncWorkflow({ users: () => [user], currentUser: u => u, eligible: () => true, state, scan,
+    scanPosition: () => null, progress() {}, enterUser() {}, leaveUser() {}, random: () => 0, sleep: async () => {} });
+  return { state, pages, scan, source, data, workflow };
+}
+
+test('recent and historical scans stop at the last page and restart stale cursors within bounds', async () => {
+  for (const total of [0, 1, 20, 27, 60, 261]) {
+    const f = paginationFixture(total);
+    try {
+      f.state.updateFolderScan(user.id, 1, { nextHistoryPage: 99 });
+      assert.deepEqual(await f.workflow.run(false, false), { completed: 1, failed: 0, skipped: 0 });
+      assert.deepEqual(f.pages, Array.from({ length: Math.max(1, Math.ceil(total / 20)) }, (_, i) => i + 1));
+      assert.equal(f.state.getFolderScan(user.id, 1, 'Favorites').initStatus, 'complete');
+      f.pages.length = 0;
+      f.source.total = undefined;
+      await f.workflow.run(true, false);
+      assert.equal(f.pages.at(-1), Math.max(1, Math.ceil(total / 20)));
+    } finally { f.state.close(); }
+  }
+});
+
+test('only a complete, consistent source listing can retire missing favorites', async () => {
+  const f = paginationFixture(27);
+  const full = () => f.scan.all(user, 1, 'Favorites');
+  const active = () => f.state.getRelationStatus(user.id, 1, 'BVTEST26')?.activeInFavorite;
+  try {
+    await full();
+    for (const flag of ['stop', 'duplicate', 'change'] as const) {
+      f.source[flag] = true;
+      await assert.rejects(full(), BiliResponseFormatError);
+      assert.equal(active(), true);
+      assert.equal(f.state.getFolderScan(user.id, 1, 'Favorites').initStatus, 'initializing');
+      f.source[flag] = false;
+    }
+    f.data.pop();
+    f.source.total = undefined;
+    await assert.rejects(full(), BiliResponseFormatError);
+    assert.equal(active(), true);
+    f.source.total = 26;
+    await full();
+    assert.equal(active(), false);
+  } finally { f.state.close(); }
+});
+
 for (const fail of [false, true]) {
   test(`page metadata commits as a group before side effects: ${fail ? 'rollback' : 'success'}`, async () => {
     const root = await createTestDir('scan-page-commit');
@@ -149,8 +212,8 @@ test('a contradictory later empty page preserves old relations and retries the f
     listPage: async (_cookie, mediaId, page = 1, pageSize = 20) => {
       calls.push([mediaId, page]);
       if (mediaId === 2) return decodeFavoriteItemsPage({medias: [], has_more: false}, page, pageSize);
-      if (page === 1) return decodeFavoriteItemsPage({medias: [{bvid: item.bvid, title: item.title}], has_more: true, info: {media_count: 40}}, page, pageSize);
-      return decodeFavoriteItemsPage({medias: broken ? [] : [{bvid: previous.bvid}], has_more: broken, info: {media_count: 40}}, page, pageSize);
+      const medias = Array.from({length: 20}, (_, i) => ({ bvid: i ? `BV${page}_${i}` : page === 1 ? item.bvid : previous.bvid }));
+      return decodeFavoriteItemsPage({medias: page === 2 && broken ? [] : medias, has_more: page === 1 || broken, info: {media_count: 40}}, page, pageSize);
     },
     refreshAccount: sharedRefresh(accounts, async () => { throw new Error('unexpected auth refresh'); }),
     resolveSelfVisible: async (_cookie, _uid, value) => value, cacheCover() {}, progress() {}, recordCount() {}, probe() {}, enqueue: () => false,

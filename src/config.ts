@@ -57,6 +57,7 @@ export interface AppConfig {
   pollIntervalMinutes: number;
   perVideoDelaySeconds: number;
   uploadLayout: UploadLayout;
+  uploadTransport?: "webdav" | "openlist";
   alistUrl: string;
   alistBrowserUrl: string;
   alistUsername: string;
@@ -92,6 +93,7 @@ const defaultConfig: AppConfig = {
   pollIntervalMinutes: 10,
   perVideoDelaySeconds: 15,
   uploadLayout: "user-folder-video",
+  uploadTransport: "webdav",
   alistUrl: "http://alist:5244",
   alistBrowserUrl: "",
   alistUsername: "admin",
@@ -132,6 +134,7 @@ export function decodeStoredConfig(value: unknown): Partial<AppConfig> & { start
       case 'pollIntervalMinutes': if (typeof raw === 'number' && Number.isFinite(raw)) decoded.pollIntervalMinutes = raw; else invalid(key); break;
       case 'perVideoDelaySeconds': if (typeof raw === 'number' && Number.isFinite(raw)) decoded.perVideoDelaySeconds = raw; else invalid(key); break;
       case 'uploadLayout': if (isUploadLayout(raw)) decoded.uploadLayout = raw; else invalid(key); break;
+      case 'uploadTransport': if (raw === 'webdav' || raw === 'openlist') decoded.uploadTransport = raw; else invalid(key); break;
       case 'alistUrl': if (typeof raw === 'string') decoded.alistUrl = raw; else invalid(key); break;
       case 'alistBrowserUrl': if (typeof raw === 'string') decoded.alistBrowserUrl = raw; else invalid(key); break;
       case 'alistUsername': if (typeof raw === 'string') decoded.alistUsername = raw; else invalid(key); break;
@@ -185,6 +188,7 @@ export function normalizeLoadedConfig(input: Partial<AppConfig> & { startupRecov
   if (input.pollIntervalMinutes !== undefined) merged.pollIntervalMinutes = input.pollIntervalMinutes;
   if (input.perVideoDelaySeconds !== undefined) merged.perVideoDelaySeconds = input.perVideoDelaySeconds;
   if (input.uploadLayout !== undefined) merged.uploadLayout = input.uploadLayout;
+  if (input.uploadTransport !== undefined) merged.uploadTransport = input.uploadTransport;
   if (input.alistUrl !== undefined) merged.alistUrl = input.alistUrl;
   if (input.alistBrowserUrl !== undefined) merged.alistBrowserUrl = input.alistBrowserUrl;
   if (input.alistUsername !== undefined) merged.alistUsername = input.alistUsername;
@@ -291,6 +295,7 @@ const allowedKeys = new Set<keyof AppConfig>([
   "pollIntervalMinutes",
   "perVideoDelaySeconds",
   "uploadLayout",
+  "uploadTransport",
   "alistUrl",
   "alistBrowserUrl",
   "alistUsername",
@@ -467,6 +472,9 @@ export function validateConfig(input: Partial<AppConfig>) {
     return "playbackDeliveryMode must be auto or proxy";
   }
 
+  if (input.uploadTransport !== undefined && input.uploadTransport !== "webdav" && input.uploadTransport !== "openlist") {
+    return "uploadTransport is invalid";
+  }
   if (input.uploadLayout !== undefined) {
     if (![
       "user-folder-video",

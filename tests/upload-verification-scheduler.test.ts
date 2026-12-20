@@ -526,6 +526,7 @@ test("transfer-session verification uses the same timeout and manual recovery pa
   assert.equal(recovery!.payload.awaitingManualRecovery, true);
   assert.equal(recovery!.payload.resumeOnly, true);
   assert.equal(recovery!.payload.sessionId, "transfer-session-timeout");
+  assert.match(manager.getDatabase().db.prepare("SELECT reason FROM failures WHERE bvid='BVVERIFY'").pluck().get() as string, /未收到上传成功确认/);
   scheduler.stop();
   manager.close();
   await removeTestDir(runtime);
@@ -568,6 +569,7 @@ test("one transfer session creates one session-level verification job for multip
     assert.equal(jobs[0].dedupeKey, "verify-session:u1:1:BVVERIFY:main:session-multi:g1");
     assert.equal(jobs[0].payload.sessionVerification, true);
     assert.equal(jobs[0].payload.sessionId, "session-multi");
+    assert.equal(jobs[0].payload.putCompletedAt, undefined);
     assert.equal(jobs[0].payload.sessionGeneration, undefined);
   } finally {
     scheduler.stop();

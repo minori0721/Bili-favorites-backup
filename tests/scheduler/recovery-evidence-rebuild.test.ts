@@ -472,6 +472,27 @@ test('page identity, strict target evidence and unacknowledged uploads cannot us
   } finally { await f.close(); }
 });
 
+test('repeated missing files never invent HTTP evidence or replace a recorded status', async () => {
+  const f = await fixture();
+  try {
+    for (const status of [undefined, 500, 405]) {
+      const id = 'absent-' + status;
+      const session = f.transfer(id, true);
+      f.sessions.updateFile(session.id, 'v.mp4', { attempts: 2 }, session.generation);
+      const job = f.enqueue(id, {sessionId: session.id, sessionGeneration: session.generation, remoteWriteStatus: status});
+      const service = f.assessment(async () => ({status:'missing', parentStatus:'visible'}));
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const {assessment} = await service.assess(job.id, {allowAutomatic: true});
+        assert.equal(assessment?.writeStatus, status);
+        assert.equal(assessment?.writeEvidence, 'repeated_missing_parent_visible');
+        assert.ok(assessment.nextCheckAt);
+        f.control.now = assessment.nextCheckAt;
+      }
+    }
+    assert.equal(f.control.dispatches, 0);
+  } finally { await f.close(); }
+});
+
 test('remote write rejection keeps scheduled read-only checks and finalizes when files become visible', async () => {
   const f = await fixture();
   try {
