@@ -190,7 +190,13 @@ docker compose logs --tail=100 app
 
 `v2.7.0` 增加 UP 订阅，首次启动自动将 SQLite schema 11 升级到 12，并在 `data/backups` 保留经校验的升级前快照。JSON 状态 schema 13 与迁移包清单 schema 3 不变；旧版不能直接读取 schema 12，回滚需恢复升级前的数据备份。宝塔 / Nginx 反代部署还需显式配置 `TRUST_PROXY`，HTTPS 同时配置 `COOKIE_SECURE=true`。更新前请阅读[升级说明](https://minori0721.github.io/Bili-favorites-backup/operations/update)与[数据迁移](https://minori0721.github.io/Bili-favorites-backup/operations/migration)。
 
+**开发版升级提醒**：当前 `dev` 首次启动会将旧版 SQLite 数据库升级至 schema 13。切回 v2.7.3 前请[恢复升级前的备份](https://minori0721.github.io/Bili-favorites-backup/operations/migration#回滚旧镜像)。
+
 ## 常见问题
+
+**多个视频上传失败，需要逐个重试吗？**
+
+开发版可在“任务 → 待处理”中按原因批量复核，确认缺失后再续传。遇到网盘每日流量超限时，可在“自动恢复”中查看下次重试时间。[查看处理步骤](https://minori0721.github.io/Bili-favorites-backup/features/recovery#上传问题怎么处理)
 
 **为什么上传后还在等待确认？**
 

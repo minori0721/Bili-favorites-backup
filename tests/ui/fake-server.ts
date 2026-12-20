@@ -45,7 +45,7 @@ type TestState = {
   storageCheckCount: number;
   storageCheckBody: unknown;
   storageCheckMode: "ok" | "path_error";
-  queueBoardMode: "empty" | "manual_wait" | "media_retry" | "partial_upload";
+  queueBoardMode: "empty" | "manual_wait" | "media_retry" | "partial_upload" | "daily_quota" | "grouped";
   onlineNavigationCount: number;
   onlineItemQueries: string[];
   mediaProbeStartCount: number;
@@ -299,6 +299,8 @@ app.post("/__test/reset", async (request, response) => {
   if (request.body?.storageCheckMode === "path_error") state.storageCheckMode = "path_error";
   if (request.body?.queueBoardMode === "manual_wait") state.queueBoardMode = "manual_wait";
   if (request.body?.queueBoardMode === "media_retry") state.queueBoardMode = "media_retry";
+  if (request.body?.queueBoardMode === "grouped") state.queueBoardMode = "grouped";
+  if (request.body?.queueBoardMode === "daily_quota") state.queueBoardMode = "daily_quota";
   if (request.body?.queueBoardMode === "partial_upload") state.queueBoardMode = "partial_upload";
   if (request.body?.mediaProbeMode === "failed") state.mediaProbeMode = "failed";
   if (request.body?.mediaProbeMode === "refine_mismatch") state.mediaProbeMode = "refine_mismatch";
@@ -522,7 +524,12 @@ app.get("/api/queue/state", (_request, response) => {
   const manualWaitQueue = state.queueBoardMode === "manual_wait";
   const mediaRetryQueue = state.queueBoardMode === "media_retry";
   const partialUploadQueue = state.queueBoardMode === "partial_upload";
-  const queueItems = manualWaitQueue ? [{
+  const queueItems = state.queueBoardMode === "daily_quota" ? [{
+    id: "quota-job", bvid: "BV1PARTIAL01", title: "多分 P 视频", upperName: "测试UP",
+    detail: "网盘每日流量已达上限，等待额度恢复", status: "retry_wait", phase: "retry_wait",
+    lifecycleState: "daily_quota_wait", recoveryJobId: "quota-job", nextAction: "retry",
+    nextActionAt: Date.now() + 3600000, retries: 0, maxRetries: 3,
+  }] : manualWaitQueue ? [{
     id: "job-remote-visibility",
     bvid: "BV1wzGP6jEPh",
     title: "99ninth_ AZUR LANE 2026 Summer Festival…",
@@ -730,8 +737,12 @@ app.get("/api/queue/state", (_request, response) => {
       detail: "没有运行中的任务",
       queuedActions: [],
     },
-    issues: visibleIssues,
-    backgroundRecoveries: disposition === "background" ? issues.map((issue) => ({ ...issue, disposition })) : [],
+    issues: state.queueBoardMode === 'grouped' ? [1,2].map(n=>({...visibleIssues[0], id:'upload.'+n, revision:'rev'+n,
+      groupKey:'test', cause:'capacity', videoTitle:'测试视频 '+n, title:'存储空间不足', summary:'请检查网盘剩余容量，释放空间后再继续。',
+      availableActions:[...visibleIssues[0].availableActions,{id:'resume_missing',label:'复核并续传',description:'仅上传确认缺失的文件'}]})) : visibleIssues,
+    backgroundRecoveries: state.queueBoardMode === 'grouped' ? [{...issues[0],id:'upload.auto',revision:'auto1',cause:'quota',
+      disposition:'background',title:'网盘今日流量已达上限',summary:'等待额度恢复后继续上传。',severity:'info',
+      recommendedAction:{id:'quota_retry',label:'立即重试'},availableActions:[{id:'quota_retry',label:'立即重试'},{id:'quota_later',label:'延后 1 小时'}]}] : disposition === "background" ? issues.map((issue) => ({ ...issue, disposition })) : [],
     actionRequiredIssues: disposition === "action_required" ? visibleIssues : [],
     intentionalConfirmations: candidateIssue ? visibleIssues : [],
     issueSummary: {
@@ -741,7 +752,7 @@ app.get("/api/queue/state", (_request, response) => {
       info: 0,
       actionRequired: disposition === "action_required" ? 1 : 0,
       intentional: candidateIssue ? 1 : 0,
-      background: disposition === "background" ? 1 : 0,
+      background: state.queueBoardMode === "grouped" || disposition === "background" ? 1 : 0,
     },
     recovery: manualWaitQueue || partialUploadQueue ? { pendingUploads: 1 } : {},
     chargingAccess: {}, downloadRecovery: {}, uploadHealth: { state: "closed" as const }, downloadApiHealth: { state: "healthy" as const },

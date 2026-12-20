@@ -1,4 +1,5 @@
 import { projectRemoteFilePreviews } from './remote-file-preview-projection.js';
+import { FAILURE_EVENTS_SCHEMA, trackFailures } from './repositories/failure-events.js';
 import Database from "better-sqlite3";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -26,7 +27,7 @@ import type {
   VideoArchiveEntry,
 } from "./state.js";
 
-export const DATABASE_SCHEMA_VERSION = 12;
+export const DATABASE_SCHEMA_VERSION = 13;
 export const LEGACY_QUALITY_DOWNLOAD_JOBS_MARKER = "legacy_quality_download_jobs_v1";
 export const LEGACY_TEMP_CACHE_MARKER = "legacy_temp_cache_v1";
 export const LEGACY_UNAVAILABLE_COVER_BACKFILL_MARKER = "unavailable_cover_backfill_v1";
@@ -91,6 +92,7 @@ export interface PermanentFailureRelationRecord {
 
 const SCHEMA_SQL = `
 ${UP_SUBSCRIPTION_SCHEMA}
+${FAILURE_EVENTS_SCHEMA}
 CREATE TABLE IF NOT EXISTS schema_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -1018,6 +1020,7 @@ export class StateDatabase {
         this.db.pragma(`user_version = ${DATABASE_SCHEMA_VERSION}`);
         this.db.prepare("INSERT OR REPLACE INTO schema_meta(key, value) VALUES('database_schema', ?)").run(String(DATABASE_SCHEMA_VERSION));
       })();
+      trackFailures(this.db);
       if (schemaMigrationFrom !== null) {
         console.log(
           `[Database] Completed SQLite schema migration ${schemaMigrationFrom} -> ${DATABASE_SCHEMA_VERSION} `
@@ -2085,6 +2088,7 @@ export class StateDatabase {
   replaceState(state: StateFile) {
     const transaction = this.db.transaction(() => {
       this.db.exec(`
+        DELETE FROM failure_events;
         DELETE FROM jobs;
         DELETE FROM transfer_session_files;
         DELETE FROM transfer_sessions;
@@ -2309,6 +2313,7 @@ export class StateDatabase {
         DELETE FROM archive_video_decisions;
         DELETE FROM archive_global_exclusions;
         DELETE FROM up_subscriptions;
+        DELETE FROM failure_events;
         DELETE FROM jobs;
         DELETE FROM transfer_session_files;
         DELETE FROM transfer_sessions;

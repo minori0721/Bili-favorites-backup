@@ -70,7 +70,7 @@ export interface JobRepository {
   extendLeases(ids: readonly string[], leaseOwner: string, leaseMs: number): { renewedIds: string[]; leaseExpiresAt: number };
   complete(id: string, leaseOwner?: string): boolean;
   completeAndEnqueue(id: string, leaseOwner: string, inputs: EnqueuePersistentJob[]): PersistentJobRecord[] | null;
-  retry(id: string, leaseOwner: string, error: string, notBefore: number): {
+  retry(id: string, leaseOwner: string, error: string, notBefore: number, reviewPartialUpload?: boolean): {
     updated: boolean;
     exhausted: boolean;
     attempts?: undefined;
@@ -89,7 +89,7 @@ export interface JobRepository {
     updated: boolean;
     attempts: number;
   };
-  defer(id: string, leaseOwner: string, error: string, notBefore: number): boolean;
+  defer(id: string, leaseOwner: string, error: string, notBefore: number, payload?: Record<string, unknown>): boolean;
   consumeUploadReuploadPermission(id: string, leaseOwner: string, relativePath: string): boolean;
   parkManualRecovery(id: string, leaseOwner: string, error: string, payloadPatch?: Record<string, unknown>): boolean;
   recoverExpiredLeases(now?: number): number;
@@ -107,6 +107,9 @@ export interface JobRepository {
   cancelEncodingRetryChildren(parentId: string, generation: number): number;
   completeEncodingRetryParent(parentId: string, generation: number): boolean;
   completeEncodingRetryCommit(parentId: string, generation: number, childId?: string, leaseOwner?: string): boolean;
+  listQuotaUploads(): PersistentJobRecord[];
+  delayQuotaUpload(id: string, retryAt: number, until: number): boolean;
+  wakeQuotaUpload(id: string, retryAt: number): boolean;
   wakeManualJob(id: string, payloadPatch?: Record<string, unknown>, notBefore?: number): PersistentJobRecord | null;
   abandonRecovery(id: string, reason?: string, payloadPatch?: Record<string, unknown>): boolean;
   counts(): Record<string, Record<string, number>>;

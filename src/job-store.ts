@@ -155,6 +155,9 @@ export class PersistentJobStore implements JobRepository {
         last_error=CASE WHEN jobs.dedupe_key LIKE 'upload-session:%' AND jobs.status IN ('completed','failed') THEN NULL WHEN jobs.status='failed' AND json_extract(jobs.payload_json, '$.awaitingManualRecovery')=1 THEN jobs.last_error WHEN jobs.status='failed' THEN NULL ELSE jobs.last_error END,
         max_attempts=MAX(jobs.max_attempts, excluded.max_attempts),
         updated_at=excluded.updated_at
+      -- Duplicate discovery must not shorten a quota wait or discard its session.
+      WHERE NOT (jobs.status='retry_wait' AND jobs.kind IN ('upload','history_upload')
+        AND COALESCE(json_extract(jobs.payload_json,'$.dailyQuotaRetryAt'),-1)=jobs.not_before)
     `).run({
       id,
       kind: input.kind,
@@ -448,7 +451,7 @@ export class PersistentJobStore implements JobRepository {
       return next;
     })();
   }
-  retry(id: string, leaseOwner: string, error: string, notBefore: number) {
+  retry(id: string, leaseOwner: string, error: string, notBefore: number, reviewPartialUpload = false) {
     const now = this.now();
     const value = this.stateDatabase.db.prepare("SELECT kind, attempts, max_attempts FROM jobs WHERE id=? AND lease_owner=?").get(id, leaseOwner);
     if (value === undefined) return { updated: false, exhausted: false };
@@ -464,7 +467,12 @@ export class PersistentJobStore implements JobRepository {
           if (payloadValue === undefined) throw new Error("Persistent job disappeared during retry transaction");
           const payloadRow = decodePayloadRow(payloadValue, "upload retry payload");
           const payload = readPersistedJobPayload(payloadRow.payload_json, "upload retry payload");
-          payloadPatch = JSON.stringify({ ...payload, awaitingManualRecovery: true, resumeOnly: true, allowReupload: false });
+          payloadPatch = JSON.stringify({ ...payload, awaitingManualRecovery: true, resumeOnly: true, allowReupload: false,
+            // Only ordinary uploads may resume after absence checks. A one-shot
+            // manual authorization must never turn into automatic permission.
+            exhaustedNormalUpload: reviewPartialUpload && kind === 'upload' && !payload.resumeOnly && !payload.allowReupload
+              && !payload.conflictCandidateOnly && !payload.encodingRetry ? true : undefined,
+          });
         }
         this.stateDatabase.db.prepare(`
           UPDATE jobs SET status='failed', attempts=?, not_before=?, lease_owner=NULL, lease_expires_at=NULL,
@@ -586,12 +594,12 @@ export class PersistentJobStore implements JobRepository {
     return { updated, attempts };
   }
 
-  defer(id: string, leaseOwner: string, error: string, notBefore: number) {
+  defer(id: string, leaseOwner: string, error: string, notBefore: number, payload?: Record<string, unknown>) {
     const now = this.now();
     return this.stateDatabase.db.prepare(`
       UPDATE jobs SET status='retry_wait', not_before=?, lease_owner=NULL, lease_expires_at=NULL,
-        last_error=?, updated_at=? WHERE id=? AND lease_owner=?
-    `).run(Math.max(now, Math.floor(notBefore)), error.slice(0, 1000), now, id, leaseOwner).changes === 1;
+        payload_json=COALESCE(?,payload_json), last_error=?, updated_at=? WHERE id=? AND lease_owner=?
+    `).run(Math.max(now, Math.floor(notBefore)), payload ? JSON.stringify(payload) : null, error.slice(0, 1000), now, id, leaseOwner).changes === 1;
   }
 
   consumeUploadReuploadPermission(id: string, leaseOwner: string, relativePath: string) {
@@ -888,6 +896,33 @@ export class PersistentJobStore implements JobRepository {
       return true;
     })();
   }
+  listQuotaUploads() {
+    return decodeJobRows(this.stateDatabase.db.prepare(`
+      SELECT * FROM jobs WHERE status='retry_wait' AND kind IN ('upload','history_upload')
+      AND json_extract(payload_json,'$.dailyQuotaRetryAt')=not_before AND ${RECOVERY_NOT_STOPPED_SQL}
+      ORDER BY not_before ASC LIMIT 1000
+    `).all(), 'quota uploads');
+  }
+
+  delayQuotaUpload(id: string, retryAt: number, until: number) {
+    return this.stateDatabase.db.prepare(`
+      UPDATE jobs SET not_before=?,updated_at=?,payload_json=json_set(payload_json,'$.dailyQuotaRetryAt',?)
+      WHERE id=? AND kind IN ('upload','history_upload') AND status='retry_wait' AND not_before=?
+        AND json_extract(payload_json,'$.dailyQuotaRetryAt')=? AND ${RECOVERY_NOT_STOPPED_SQL}
+    `).run(until,this.now(),until,id,retryAt,retryAt).changes === 1;
+  }
+
+  wakeQuotaUpload(id: string, retryAt: number) {
+    const now = this.now();
+    return this.stateDatabase.db.prepare(`
+      UPDATE jobs SET status='pending', not_before=?, updated_at=?, last_error=NULL,
+        payload_json=json_remove(payload_json,'$.dailyQuotaRetryAt')
+      WHERE id=? AND kind IN ('upload','history_upload') AND status='retry_wait'
+        AND not_before=? AND json_extract(payload_json,'$.dailyQuotaRetryAt')=?
+        AND ${RECOVERY_NOT_STOPPED_SQL}
+    `).run(now, now, id, retryAt, retryAt).changes === 1;
+  }
+
   wakeManualJob(id: string, payloadPatch: Record<string, unknown> = {}, notBefore = this.now()) {
     if (isRecoveryStopped(this.findById(id)?.payload)) return null;
     const value = this.stateDatabase.db.prepare("SELECT status, payload_json FROM jobs WHERE id=?").get(id);

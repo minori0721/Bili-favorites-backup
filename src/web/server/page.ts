@@ -879,7 +879,7 @@ function getModals() {
         <button id="recoveryIssuesBackBtn" class="recovery-issues-back" type="button" aria-label="返回待处理列表" title="返回">←</button>
         <div class="recovery-issues-heading">
           <h2 id="recoveryIssuesTitle">待处理问题</h2>
-          <p>只显示需要你决定的事项；其他异常会在后台自动复核。</p>
+          <p>同一问题可一起处理，也可以选择单个任务查看。</p>
         </div>
         <div id="recoveryIssuesSummary" class="recovery-issues-summary" aria-live="polite"></div>
         <button id="closeRecoveryIssuesBtn" class="recovery-issues-close" type="button" aria-label="关闭待处理问题" title="关闭">×</button>

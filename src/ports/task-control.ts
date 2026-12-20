@@ -7,7 +7,7 @@ export type UploadRecoveryResult =
   | { ok: true; job: { id: string }; idempotent: boolean; resolved?: string };
 
 export interface RecoveryPort {
-  recoverUploadJob(jobId: string, allowReupload?: boolean): Promise<UploadRecoveryResult>;
+  recoverUploadJob(jobId: string, allowReupload?: boolean, quotaRetryAt?: number): Promise<UploadRecoveryResult>;
   resolveRecoveryIssue(id: string, action: RecoveryIssueActionId, options: RecoveryActionOptions): Promise<RecoveryActionResult>;
 }
 

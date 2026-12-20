@@ -1,10 +1,11 @@
+import { diagnose, storageIdentity, causeLabel } from '../failure-diagnosis.js';
 import { UploadTask, QualityUpgradeUploadReplaceTask, QualityUpgradeReplaceTask, QualityUpgradeCleanupTask, type QualityUpgradeTask } from '../tasks.js';
 import type { JobRepository } from '../repositories/jobs.js';
 import { logManager } from '../logger.js';
 import { sanitizeUploadText, REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE, type UploadFailureInfo, type UploadCircuitBreaker } from '../upload-health.js';
 import { strictEncodingDiagnosticPatch, strictQualityDiagnosticPatch } from '../download-session.js';
 import { serializeQualityUpgrade } from './quality-rules.js';
-import { computeQualityCleanupRetryDelayMs, computeUploadSessionRetryDelayMs, ISOLATED_DETERMINISTIC_UPLOAD_RETRY_MS } from './retry-policy.js';
+import { dailyUploadDelay, isDailyUploadQuota, computeQualityCleanupRetryDelayMs, computeUploadSessionRetryDelayMs, ISOLATED_DETERMINISTIC_UPLOAD_RETRY_MS } from './retry-policy.js';
 import { readTaskFailure } from './task-failure.js';
 type QualityUploadPhaseTask = QualityUpgradeUploadReplaceTask | QualityUpgradeReplaceTask | QualityUpgradeCleanupTask;
 type Upload = UploadTask | QualityUploadPhaseTask;
@@ -12,7 +13,7 @@ function isQualityUploadPhaseTask(task: unknown): task is QualityUploadPhaseTask
   return task instanceof QualityUpgradeUploadReplaceTask || task instanceof QualityUpgradeReplaceTask || task instanceof QualityUpgradeCleanupTask;
 }
 interface Dependencies {
-  jobStore: Pick<JobRepository, 'complete' | 'findById' | 'updatePayload' | 'parkManualRecovery' | 'retryIndefinitely' | 'retry'>;
+  jobStore: Pick<JobRepository, 'complete' | 'findById' | 'updatePayload' | 'parkManualRecovery' | 'defer' | 'retryIndefinitely' | 'retry'>;
   uploadCircuit: Pick<UploadCircuitBreaker, 'getRetryAt' | 'getSnapshot'>;
   downloadQueue: { poke(): void };
   leaseOwner: string;
@@ -47,12 +48,42 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
         return;
       }
       const failure = deps.recordUploadFailure(task, rawError);
-      if (task.persistentJobId && (failure.remoteErrorCode || failure.responseHeaders || failure.responseSnippet || failure.remoteWriteStatus || failure.remoteParentStatus)) {
+      const cause = diagnose(failure);
+      const diagnosis = {
+        failureCause: cause, failureStatus: failure.status,
+        ...(task instanceof UploadTask ? { failureStorage: storageIdentity(task.config),
+          failureTransport: task.config.uploadTransport || 'webdav',
+          failureStage: task.conflictCandidateAttempted ? 'candidate' : 'upload' } : {}),
+      };
+      if (task instanceof UploadTask && task.persistentJobId && !task.reuploadPermissionUsed
+        && isDailyUploadQuota(failure.remoteErrorCode)) {
+        const live = deps.jobStore.findById(task.persistentJobId);
+        if (live && live.leaseOwner === deps.leaseOwner) {
+          const round = Math.min(4, (Number(live.payload.dailyQuotaRound) || 0) + 1);
+          const retryAt = deps.now() + dailyUploadDelay(round, deps.random);
+          const files = task.sessionId && !task.conflictCandidateAttempted
+            ? task.transferSessionStore?.listFiles(task.sessionId, task.sessionGeneration) : undefined;
+          const progress = files && files.length > 1
+            ? ` · 已确认 ${files.filter(file => file.status === 'verified').length}/${files.length} 个分 P` : '';
+          const summary = '网盘每日流量已达上限，等待额度恢复' + progress;
+          if (deps.jobStore.defer(live.id, deps.leaseOwner, summary, retryAt, {
+            ...live.payload, ...diagnosis, dailyQuotaRound: round, dailyQuotaRetryAt: retryAt, remoteErrorCode: failure.remoteErrorCode,
+          })) {
+            logManager.push({ timestamp: new Date().toISOString(), type: 'upload', level: 'warn',
+              summary: `${task.bvid} ${summary}`, raw: `${failure.remoteErrorCode} next=${new Date(retryAt).toISOString()}`,
+              bvid: task.bvid, simpleVisible: true });
+          }
+        }
+        deps.downloadQueue.poke();
+        deps.dispatchPersistentJobs();
+        return;
+      }
+      if (task.persistentJobId) {
         const current = deps.jobStore.findById(task.persistentJobId);
-        if (current) {
+        if (current && current.leaseOwner === deps.leaseOwner) {
           deps.jobStore.updatePayload(task.persistentJobId, {
-            ...current.payload,
-            ...(failure.remoteErrorCode ? { remoteErrorCode: failure.remoteErrorCode } : {}),
+            ...current.payload, ...diagnosis,
+            dailyQuotaRound: undefined, dailyQuotaRetryAt: undefined, remoteErrorCode: failure.remoteErrorCode,
             ...(failure.responseHeaders ? { responseHeaders: failure.responseHeaders } : {}),
             ...(failure.responseSnippet ? { responseSnippet: failure.responseSnippet } : {}),
             ...(failure.remoteWriteStatus ? { remoteWriteStatus: failure.remoteWriteStatus } : {}),
@@ -69,8 +100,11 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
         && failure.code === REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE;
       const remoteWriteRejected = !isQualityUploadPhaseTask(task)
         && failure.remoteWriteEvidence === "target_missing_parent_visible";
+      const needsRepair = task instanceof UploadTask && !task.conflictCandidateAttempted
+        && (['capacity','disk','grant','proxy','path','name','length','flow'].includes(cause)
+          || (cause === 'permission' && Boolean(failure.remoteErrorCode)));
       const authorizedRecovery = task instanceof UploadTask && task.reuploadPermissionUsed;
-      if (!manualConflict && !remoteSizeLimit && !remoteWriteRejected) logTaskError(task, error);
+      if (!manualConflict && !remoteSizeLimit && !remoteWriteRejected && !needsRepair) logTaskError(task, error);
       if (isQualityUploadPhaseTask(task)) {
         task.control.error = rawError instanceof Error ? rawError : new Error(String(rawError));
         if (task.persistentJobId) {
@@ -141,8 +175,11 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
       const uploadHealth = deps.uploadCircuit.getSnapshot();
       const isolatedDeterministicFailure = failure.category === "deterministic" && uploadHealth.state === "closed";
       if (task.persistentJobId) {
-        if (manualConflict || authorizedRecovery || remoteSizeLimit || remoteWriteRejected) {
-          const assessment = remoteSizeLimit
+        if (manualConflict || authorizedRecovery || remoteSizeLimit || remoteWriteRejected || needsRepair) {
+          const assessment = needsRepair
+            ? {kind: 'manual_review' as const, checkedAt: deps.now(), localStatus: 'unknown' as const,
+              remoteStatus: 'unknown' as const, summary: causeLabel(cause), remoteErrorCode: failure.remoteErrorCode}
+            : remoteSizeLimit
             ? {
               kind: "remote_size_limit" as const,
               checkedAt: deps.now(),
@@ -180,6 +217,7 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
             allowReupload: false,
             resumeOnly: true,
             manualRecoveryReason: failure.summary,
+            ...(needsRepair ? { recoveryEvidenceChecked: true } : {}),
             ...(failure.remoteErrorCode ? { remoteErrorCode: failure.remoteErrorCode } : {}),
             ...(failure.responseHeaders ? { responseHeaders: failure.responseHeaders } : {}),
             ...(failure.responseSnippet ? { responseSnippet: failure.responseSnippet } : {}),
@@ -195,7 +233,9 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
               timestamp: new Date().toISOString(),
               type: "upload",
               level: "error",
-              summary: remoteSizeLimit
+              summary: needsRepair
+                ? `${task.bvid} 上传暂停：${causeLabel(cause)}，请在处理中心查看`
+                : remoteSizeLimit
                 ? `${task.historyOnly ? "历史分P" : "上传"}因远端单文件限制暂停 ${task.bvid}：请检查存储设置后再继续`
                 : remoteWriteRejected
                 ? `${task.historyOnly ? "历史分P" : "上传"}因远端写入结果未确认而暂停 ${task.bvid}：可尝试一次换编码；未执行归档替换`
@@ -206,7 +246,7 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
               bvid: task.bvid,
               simpleVisible: true,
             });
-            if (manualConflict && !task.conflictCandidateAttempted && !task.persistentJob?.payload?.conflictCandidateOnly && task.persistentJobId) {
+            if (!needsRepair && manualConflict && !task.conflictCandidateAttempted && !task.persistentJob?.payload?.conflictCandidateOnly && task.persistentJobId) {
               deps.startConflictCandidate(task.persistentJobId, true);
             }
             deps.dispatchPersistentJobs();
@@ -216,11 +256,15 @@ export function createUploadFailureHandler(dependencies: Dependencies) {
         const retryDelayMs = error?.uploadSessionTransient
           ? computeUploadSessionRetryDelayMs(Number(task.persistentJob?.attempts || 0))
           : (isolatedDeterministicFailure ? ISOLATED_DETERMINISTIC_UPLOAD_RETRY_MS : Math.max(60_000, failure.retryAfterMs || 0));
-        const retryAt = uploadHealth.retryAt || deps.now() + retryDelayMs;
+        const limited = cause === 'rate' || cause === 'concurrency';
+        const delay = limited ? Math.max(failure.retryAfterMs || 0, Math.min(900_000, 60_000 * 2 ** (task.persistentJob?.attempts || 0))) : retryDelayMs;
+        const retryAt = limited ? Math.max(uploadHealth.retryAt || 0, deps.now() + delay) : uploadHealth.retryAt || deps.now() + delay;
         if (!task.historyOnly) {
           deps.markUploadTaskFailed(task, failure.summary);
         }
-        const retry = deps.jobStore.retry(task.persistentJobId, deps.leaseOwner, failure.summary, retryAt);
+        const reviewPartial = failure.retryable && ['server', 'transient'].includes(failure.category)
+          && !failure.remoteErrorCode && !task.conflictCandidateAttempted;
+        const retry = deps.jobStore.retry(task.persistentJobId, deps.leaseOwner, failure.summary, retryAt, reviewPartial);
         logManager.push({
           timestamp: new Date().toISOString(),
           type: "upload",

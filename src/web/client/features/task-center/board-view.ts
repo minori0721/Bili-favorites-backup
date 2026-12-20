@@ -108,7 +108,7 @@ export function createQueueBoardView({ root, renderStatus, renderActions }: Opti
             extraEl.appendChild(diagnostic);
           } else extraEl.appendChild(detail);
         }
-        if (item.phase === 'retry_wait') {
+        if (item.phase === 'retry_wait' && item.lifecycleState !== 'daily_quota_wait') {
           const retry = document.createElement('span');
           retry.className = 'queue-pill';
           retry.textContent = '重试 ' + Number(item.retries || 0) + '/' + Number(item.maxRetries || 0);

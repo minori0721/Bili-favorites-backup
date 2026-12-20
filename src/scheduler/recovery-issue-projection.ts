@@ -1,3 +1,5 @@
+import { knownCode, readCause, diagnose } from '../failure-diagnosis.js';
+import { diagnosedUpload, quotaIssue } from './diagnosed-recovery.js';
 import path from 'node:path';
 import type { PersistentJobRecord } from '../database.js';
 import type { JobRepository } from '../repositories/jobs.js';
@@ -31,6 +33,8 @@ interface RecoveryIssueProjectionDependencies {
   uploadCircuit: Pick<UploadCircuitBreaker, 'getSnapshot'>;
   now: () => number;
   isUserSyncEligible(user: BiliUser): boolean;
+  storageIdentity?(): string;
+  quotaUploads?(): PersistentJobRecord[];
   manualRecoveryJobs(): PersistentJobRecord[];
   manualDownloadRecoveryJobs(): PersistentJobRecord[];
   recoveryAssessment(payload: unknown): RecoveryAssessment | null;
@@ -97,8 +101,8 @@ function uploadRecoveryActions(
 function buildUploadRecoveryIssue(
   deps: RecoveryIssueProjectionDependencies,
   job: PersistentJobRecord,
+  payload = payloadOf(job),
 ): RecoveryIssue {
-  const payload = payloadOf(job);
   const storedMeta = (!payload.videoTitle || !payload.upperName) && job.bvid
     ? deps.state.getVideoMeta(String(job.bvid))
     : null;
@@ -108,8 +112,7 @@ function buildUploadRecoveryIssue(
     summary: `恢复证据损坏，后台将尝试重建，文件已保留：${sanitizeUploadText(payload.evidenceError, 180)}`,
   } : persistedAssessment;
   const remoteErrorCode = assessment?.remoteErrorCode || payload.remoteErrorCode;
-  const responseHeaders = assessment?.responseHeaders || payload.responseHeaders;
-  const responseSnippet = assessment?.responseSnippet || payload.responseSnippet;
+
   const retry = parseEncodingRetryContext(payload.encodingRetry);
   const retryBusy = Boolean(payload.encodingRetry && ['running', 'uploading', 'verifying'].includes(String(payload.encodingRetry.state || '')));
   const kind = (assessment?.kind || (payload.conflictRelativePath ? 'remote_size_conflict' : 'manual_review')) as RecoveryIssueKind;
@@ -150,19 +153,16 @@ function buildUploadRecoveryIssue(
     assessment?.localStatus === 'available' ? '本地文件仍保留' : '其他已验证归档不受影响',
   ];
   const diagnostic = {
+    cause: readCause(job.payload.failureCause) || diagnose({kind,remoteErrorCode}),
+    stage: job.payload.failureStage === 'candidate' ? 'candidate' : job.kind,
+    status: typeof job.payload.failureStatus === 'number' ? job.payload.failureStatus : undefined,
     issue: kind,
     task: job.kind,
     bvid: job.bvid || undefined,
-    videoTitle: payload.videoTitle || storedMeta?.title || undefined,
-    upperName: payload.upperName || storedMeta?.upperName || undefined,
-    userId: job.userId || undefined,
-    mediaId: job.mediaId ?? undefined,
     localStatus: assessment?.localStatus || 'unknown',
     remoteStatus: assessment?.remoteStatus || 'unknown',
     writeStatus: assessment?.writeStatus,
-    remoteErrorCode,
-    responseHeaders,
-    responseSnippet,
+    remoteErrorCode: knownCode(remoteErrorCode),
     writeEvidence: assessment?.writeEvidence,
     uploadAttempts: assessment?.uploadAttempts,
     requestedEncoding: assessment?.requestedEncoding,
@@ -193,15 +193,15 @@ function buildUploadRecoveryIssue(
     recommendedAction: actions[0],
     availableActions: actions,
     bvid: job.bvid || undefined,
+    videoTitle:payload.videoTitle || storedMeta?.title || undefined,
+    upperName:payload.upperName || storedMeta?.upperName || undefined,
     userId: job.userId || undefined,
     mediaId: job.mediaId ?? undefined,
     folderTitle: payload.folderTitle || undefined,
     fileName: assessment?.fileName || (payload.conflictRelativePath ? path.basename(String(payload.conflictRelativePath)) : undefined),
     expectedSize: assessment?.expectedSize,
     observedSize: assessment?.observedSize,
-    remoteErrorCode,
-    responseHeaders,
-    responseSnippet,
+    remoteErrorCode: knownCode(remoteErrorCode),
     requestedEncoding: assessment?.requestedEncoding,
     actualEncodings: assessment?.actualEncodings,
     encodingMismatch: assessment?.encodingMismatch,
@@ -261,6 +261,7 @@ function buildDownloadRecoveryIssue(
   const strictMediaTarget = payload.qualityStrict === true || payload.qualityEncodingOverride?.strict === true;
   const automaticallyResumable = downloadRecoveryDisposition(category) === 'background';
   return {
+    stage:job.kind, cause:diagnose({kind,category,summary:job.lastError}),
     id: `download.${job.id}`,
     kind,
     severity: recoveryIssueSeverity(kind),
@@ -331,8 +332,14 @@ function qualityArtifactRetryEligibility(
 
 export function createRecoveryIssueProjection(deps: RecoveryIssueProjectionDependencies) {
   const getRecoveryIssues = () => {
+    const storage = deps.storageIdentity?.();
     const issues: RecoveryIssue[] = [
-      ...deps.manualRecoveryJobs().map(job => buildUploadRecoveryIssue(deps, job)),
+      ...deps.manualRecoveryJobs().map(job => {
+        const payload = payloadOf(job);
+        const item = buildUploadRecoveryIssue(deps,job,payload);
+        return payload.evidenceError ? item : diagnosedUpload(job,item,storage);
+      }),
+      ...(deps.quotaUploads?.() || []).map(job => quotaIssue(job,storage)),
       ...deps.manualDownloadRecoveryJobs().map(job => buildDownloadRecoveryIssue(deps, job)),
     ];
     const qualityJobs = new Map<string, PersistentJobRecord>();
@@ -400,14 +407,15 @@ export function createRecoveryIssueProjection(deps: RecoveryIssueProjectionDepen
       const actionRequiredIssues = allIssues.filter(issue => issue.disposition === 'action_required');
       const intentionalConfirmations = allIssues.filter(issue => issue.disposition === 'intentional_confirmation');
       const issues = [...actionRequiredIssues, ...intentionalConfirmations];
+      const groups = [...new Map(actionRequiredIssues.map(item => [item.groupKey || item.id, item])).values()];
       return {
         issues, backgroundRecoveries, actionRequiredIssues, intentionalConfirmations,
         issueSummary: {
-          total: actionRequiredIssues.length,
-          danger: actionRequiredIssues.filter(issue => issue.severity === 'danger').length,
-          warning: actionRequiredIssues.filter(issue => issue.severity === 'warning').length,
-          info: actionRequiredIssues.filter(issue => issue.severity === 'info').length,
-          actionRequired: actionRequiredIssues.length,
+          total: groups.length,
+          danger: groups.filter(issue => issue.severity === 'danger').length,
+          warning: groups.filter(issue => issue.severity === 'warning').length,
+          info: groups.filter(issue => issue.severity === 'info').length,
+          actionRequired: groups.length,
           intentional: intentionalConfirmations.length,
           background: backgroundRecoveries.length,
         },

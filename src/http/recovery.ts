@@ -11,7 +11,12 @@ router.post("/api/queue/recover", deps.boundary(async (req, res) => {
     res.status(400).json({ success: false, message: "Invalid recovery job id" });
     return;
   }
-  const result = await deps.recoverUploadJob(jobId, req.body?.allowReupload === true);
+  const quotaRetryAt = req.body?.quotaRetryAt;
+  if (quotaRetryAt !== undefined && (!Number.isSafeInteger(quotaRetryAt) || quotaRetryAt <= 0 || req.body?.allowReupload)) {
+    res.status(400).json({ success: false, message: "Invalid quota retry" });
+    return;
+  }
+  const result = await deps.recoverUploadJob(jobId, req.body?.allowReupload === true, quotaRetryAt);
   if (!result.ok) {
     res.status(result.status).json({ success: false, message: result.message });
     return;
@@ -30,6 +35,7 @@ router.post("/api/recovery-issues/:id/actions/:action", deps.boundary(async (req
   const issueId = String(req.params.id || "").trim();
   const action = String(req.params.action || "").trim();
   const allowedActions: readonly RecoveryIssueActionId[] = [
+    "resume_missing", "quota_retry", "quota_later",
     "recheck",
     "reupload",
     "create_candidate",
@@ -57,7 +63,7 @@ router.post("/api/recovery-issues/:id/actions/:action", deps.boundary(async (req
     return;
   }
   res.setHeader("Cache-Control", "private, no-store");
-  res.json({ success: true, data: { issues: result.issues } });
+  res.json({ success: true, data: { issues: result.issues, processed: result.processed, skipped: result.skipped } });
 }));
 
   return router;

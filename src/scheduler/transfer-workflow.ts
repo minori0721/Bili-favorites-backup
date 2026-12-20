@@ -10,6 +10,8 @@ import {
   QualityUpgradeUploadReplaceTask,
   UploadTask,
 } from '../tasks.js';
+import { diagnose } from '../failure-diagnosis.js';
+import { isDailyUploadQuota } from './retry-policy.js';
 import { taskUploadFailure } from './task-failure.js';
 import {
   REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE,
@@ -115,6 +117,8 @@ export function createTransferWorkflow(deps: Dependencies) {
   }
   function recordUploadFailure(task: UploadPhaseTask, error: unknown) {
     const failure = taskUploadFailure(error, task.remotePath || '<remote>');
+    // A rejected large file says nothing about other uploads on this mount.
+    if (isDailyUploadQuota(failure.remoteErrorCode) || ['grant','name','length','flow','capacity','session','concurrency','path'].includes(diagnose(failure))) return failure;
     if (failure.code !== REMOTE_SINGLE_FILE_SIZE_LIMIT_CODE && !failure.remoteWriteEvidence) {
       deps.transferRuntime.recordFailure(uploadTaskKey(task), failure);
     } else {

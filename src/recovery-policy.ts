@@ -25,6 +25,9 @@ export type RecoveryIssueKind =
   | "storage_backend";
 
 export type RecoveryIssueActionId =
+  | "resume_missing"
+  | "quota_retry"
+  | "quota_later"
   | "recheck"
   | "reupload"
   | "create_candidate"
@@ -118,7 +121,7 @@ export interface RecoveryPolicyContext {
   qualityChoices?: RecoveryIssueActionChoice[];
 }
 
-const actions = {
+export const actions = {
   recheck: (): RecoveryIssueAction => ({
     id: "recheck",
     label: "重新检查远端",

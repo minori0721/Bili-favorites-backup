@@ -17,7 +17,7 @@ export function createQueueRecoveryActions({ root, api, confirm, refresh, notify
   const pending = new Map<string, AbortController>();
   let generation = 0;
 
-  async function recover(jobId: string, allowReupload: boolean, trigger: HTMLButtonElement) {
+  async function recover(jobId: string, allowReupload: boolean, trigger: HTMLButtonElement, quotaRetryAt?: number) {
     if (pending.has(jobId) || !root.contains(trigger)) return false;
     const token = generation;
     const controller = new AbortController();
@@ -34,10 +34,10 @@ export function createQueueRecoveryActions({ root, api, confirm, refresh, notify
       if (generation !== token || controller.signal.aborted) return false;
       const result = await api.request('/api/queue/recover', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jobId, allowReupload }), signal: controller.signal,
+        body: JSON.stringify({ jobId, allowReupload, quotaRetryAt }), signal: controller.signal,
       });
       if (generation !== token || controller.signal.aborted) return false;
-      notify(!allowReupload && isRecord(result) && result.resolved === 'verified_archive'
+      notify(quotaRetryAt ? '已安排立即重试' : !allowReupload && isRecord(result) && result.resolved === 'verified_archive'
         ? '已确认现有归档，未重复上传'
         : (allowReupload ? '已开始重新确认并允许一次重传' : '已开始重新确认远端文件'), 'success');
       await refresh();
@@ -56,7 +56,9 @@ export function createQueueRecoveryActions({ root, api, confirm, refresh, notify
       const info = card.querySelector('.queue-info');
       if (!info) return;
       let actions = info.querySelector<HTMLElement>('.queue-recovery-actions');
-      const shouldShow = Boolean(item.awaitingManualRecovery && item.recoveryJobId && item.recoveryDisposition !== 'background');
+      const quotaWait = item.lifecycleState === 'daily_quota_wait' && item.phase === 'retry_wait'
+        && Boolean(item.recoveryJobId && item.nextActionAt);
+      const shouldShow = quotaWait || Boolean(item.awaitingManualRecovery && item.recoveryJobId && item.recoveryDisposition !== 'background');
       if (!shouldShow) {
         if (actions) actions.remove();
         return;
@@ -73,6 +75,20 @@ export function createQueueRecoveryActions({ root, api, confirm, refresh, notify
         confirmButton.type = 'button';
         confirmButton.dataset.recoveryAction = 'recheck';
         actions.appendChild(confirmButton);
+      }
+      if (item.recoveryKind === 'diagnosed_upload' && item.recoveryIssueId) {
+        actions.replaceChildren(confirmButton);
+        confirmButton.textContent = '查看处理方式';
+        confirmButton.title = '查看具体原因和可用操作';
+        confirmButton.onclick = () => openIssues(confirmButton, String(item.recoveryIssueId));
+        return;
+      }
+      if (quotaWait) {
+        actions.replaceChildren(confirmButton);
+        confirmButton.textContent = '立即重试';
+        confirmButton.title = '提前重试这条上传任务';
+        confirmButton.onclick = () => void recover(String(item.recoveryJobId), false, confirmButton, item.nextActionAt);
+        return;
       }
       confirmButton.textContent = '重新确认';
       confirmButton.title = '只检查正式远端文件，不重复上传';

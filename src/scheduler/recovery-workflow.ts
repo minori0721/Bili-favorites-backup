@@ -37,6 +37,9 @@ import {
   parseRecoveryAssessment,
   verifiedFilesFromRecovery as verifiedFilesFromRecoveryRule,
 } from './recovery-projection.js';
+import { storageIdentity } from '../failure-diagnosis.js';
+import { runRecoveryBatch } from './recovery-batch.js';
+import type { RecoveryActionOptions } from './recovery-action-contracts.js';
 import { createRecoveryWork } from './recovery-work.js';
 import { createUploadResumeService } from './upload-resume.js';
 import { createRecoveryEvidenceRebuild, preserveRecoveryEvidence } from './recovery-evidence-rebuild.js';
@@ -48,7 +51,7 @@ type LegacyDeps = Parameters<typeof createLegacyDownloadRecovery>[0];
 type IssueDeps = Parameters<typeof createRecoveryIssueProjection>[0];
 interface RecoveryWorkflowDependencies {
   stateManager: ProofDeps['stateManager'] & FinalizationDeps['stateManager'] & ConflictDeps['state'] & LegacyDeps['stateManager'] & IssueDeps['state'] & Pick<StateManager, 'runBatch' | 'markRelationRetryPending'>;
-  jobStore: Pick<JobRepository, 'findById' | 'complete' | 'updatePayload' | 'listManualRecovery' | 'listFailed' | 'listObsoleteArchiveRecoveryCandidates' | 'removeObsoleteArchiveRecoveryCandidate' | 'findByDedupeKey' | 'startEncodingRetry' | 'abandonRecovery' | 'list' | 'enqueue' | 'listLegacyDownloadRecovery' | 'findLegacyDownloadRecovery' | 'wakeManualJob' | 'restartFailedQualityAsDownload'>;
+  jobStore: Pick<JobRepository, 'findById' | 'complete' | 'updatePayload' | 'listManualRecovery' | 'listFailed' | 'listObsoleteArchiveRecoveryCandidates' | 'removeObsoleteArchiveRecoveryCandidate' | 'findByDedupeKey' | 'startEncodingRetry' | 'abandonRecovery' | 'list' | 'enqueue' | 'listLegacyDownloadRecovery' | 'findLegacyDownloadRecovery' | 'wakeManualJob' | 'wakeQuotaUpload' | 'delayQuotaUpload' | 'listQuotaUploads' | 'restartFailedQualityAsDownload'>;
   transferSessions: ProofDeps['transferSessions'] & FinalizationDeps['transferSessions'] & Pick<TransferSessionRepository, 'get' | 'listFiles' | 'supersede' | 'ensurePrepared' | 'ensureFile'>;
   database(): ReturnType<LegacyDeps['database']> & ReturnType<Parameters<typeof createLegacyRecoveryProjection>[0]['database']>;
   atomic<T>(work: () => T): T;
@@ -206,7 +209,7 @@ export function createRecoveryWorkflow(deps: RecoveryWorkflowDependencies) {
           if (!relation?.activeInFavorite || relation.accountDetachedAt || !deps.resolveRelation(relation)) return false;
         }
         const resumed = deps.jobStore.wakeManualJob(job.id, { awaitingManualRecovery: false, resumeOnly: false,
-          allowReupload: false, reuploadAuthorizedFiles: [], recoveryAssessment: undefined });
+          allowReupload: false, reuploadAuthorizedFiles: [], exhaustedNormalUpload: undefined, recoveryAssessment: undefined });
         if (resumed) deps.dispatchPersistentJobs();
         return Boolean(resumed);
       },
@@ -231,6 +234,8 @@ export function createRecoveryWorkflow(deps: RecoveryWorkflowDependencies) {
     now: deps.now,
     isUserSyncEligible: user => deps.isUserSyncEligible(user),
     manualRecoveryJobs: () => manualRecoveryJobs(),
+    quotaUploads: () => deps.jobStore.listQuotaUploads(),
+    storageIdentity: () => storageIdentity(deps.configStore.get()),
     manualDownloadRecoveryJobs: () => manualDownloadRecoveryJobs(),
     recoveryAssessment: payload => recoveryAssessment(payload),
     inspectConflictCandidateEligibility: (job, assessment) => inspectConflictCandidateEligibility(job, assessment),
@@ -349,7 +354,22 @@ export function createRecoveryWorkflow(deps: RecoveryWorkflowDependencies) {
     }).restart(jobId, options);
   }
 
-  async function resolveRecoveryIssue(issueId: string, action: RecoveryIssueActionId, options: { encodingPriority?: unknown; strict?: unknown; userId?: unknown; quality?: unknown } = {}) {
+  async function resolveRecoveryIssue(issueId: string, action: RecoveryIssueActionId, options: RecoveryActionOptions = {}) {
+    if (options.targets !== undefined || ['resume_missing','quota_retry','quota_later'].includes(action)) {
+      const epoch = deps.generation();
+      return runRecoveryBatch({
+        jobs:deps.jobStore, sessions:deps.transferSessions, locks:work.locks,
+        config:()=>deps.configStore.get(), inspect:deps.remoteFileInspector,
+        current:()=>deps.canRun() && deps.generation() === epoch,
+        issues:getRecoveryIssues, dispatch:deps.dispatchPersistentJobs,
+        recheck:id=>assessManualRecoveryJob(id,{force:true,allowAutomatic:false}),
+        eligible:job=>{
+          const relation = job.userId && job.mediaId !== undefined && job.bvid
+            ? deps.stateManager.getRelationStatus(job.userId,job.mediaId,job.bvid) : null;
+          return !!(relation?.activeInFavorite && !relation.accountDetachedAt && deps.resolveRelation(relation));
+        },
+      },issueId,action,options.targets);
+    }
     return createRecoveryActions({
       jobStore: deps.jobStore, configStore: deps.configStore, recoveryWork: work,
       getRecoveryIssueSnapshot,
@@ -368,7 +388,17 @@ export function createRecoveryWorkflow(deps: RecoveryWorkflowDependencies) {
     }).resolve(issueId, action, options);
   }
 
-  async function recoverUploadJob(jobId: string, allowReupload = false) {
+  async function recoverUploadJob(jobId: string, allowReupload = false, quotaRetryAt?: number) {
+    if (quotaRetryAt !== undefined) {
+      const waiting = deps.jobStore.findById(jobId);
+      if (!deps.canRun() || work.locks.has(jobId) || !waiting
+        || (waiting.payload.failureStorage && waiting.payload.failureStorage !== storageIdentity(deps.configStore.get()))
+        || !deps.jobStore.wakeQuotaUpload(jobId, quotaRetryAt)) {
+        return { ok: false as const, status: 409, message: '等待状态已变化，请刷新任务列表' };
+      }
+      deps.dispatchPersistentJobs();
+      return { ok: true as const, job: { id: jobId }, idempotent: false as const, resolved: 'quota_retry' };
+    }
     return createUploadResumeService({
       jobStore: deps.jobStore, transferSessions: deps.transferSessions, recoveryWork: work,
       generation: () => deps.generation(),

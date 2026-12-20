@@ -27,7 +27,7 @@ function choice<T extends string>(value: unknown, choices: readonly T[]): T | un
 }
 export function parseRecoveryAction(value: unknown) {
   const data = record(value);
-  const id = choice(data.id, ['recheck','reupload','create_candidate','redownload','redownload_with_encoding','redownload_with_quality','retry_download','retry_download_with_account','defer_download','keep_existing','use_candidate','retry_quality','retry_quality_with_encoding','retry_quality_with_quality','abandon_attempt','open_settings']);
+  const id = choice(data.id, ['resume_missing','quota_retry','quota_later','recheck','reupload','create_candidate','redownload','redownload_with_encoding','redownload_with_quality','retry_download','retry_download_with_account','defer_download','keep_existing','use_candidate','retry_quality','retry_quality_with_encoding','retry_quality_with_quality','abandon_attempt','open_settings']);
   if (!id) throw new Error('恢复动作缺少标识');
   const profile = data.mediaProfile == null ? undefined : record(data.mediaProfile);
   const choices = data.choices;
@@ -44,6 +44,8 @@ export function parseRecoveryIssue(value: unknown) {
   return {
     id: text(data.id, true)!,
     kind: text(data.kind),
+    cause: text(data.cause), groupKey: text(data.groupKey), revision: text(data.revision),
+    stage: text(data.stage), transport: text(data.transport), remoteErrorCode: text(data.remoteErrorCode),
     title: text(data.title),
     summary: text(data.summary),
     bvid: text(data.bvid),
@@ -79,6 +81,6 @@ export type RecoveryIssue = ReturnType<typeof parseRecoveryIssue>;
 export type RecoveryAction = ReturnType<typeof parseRecoveryAction>;
 export function parseRecoverySummary(value: unknown) {
   const data=record(value);
-  return { total:number(data.total) ?? 0, danger:number(data.danger) ?? 0, warning:number(data.warning) ?? 0,
+  return { background:number(data.background) ?? 0, total:number(data.total) ?? 0, danger:number(data.danger) ?? 0, warning:number(data.warning) ?? 0,
     info:number(data.info) ?? 0, actionRequired:number(data.actionRequired) ?? 0, intentional:number(data.intentional) ?? 0 };
 }

@@ -5,6 +5,11 @@ import type { RemoteFailureCategory } from '../remote-file-resolver.js';
 
 export interface RecoveryIssue {
   id: string;
+  cause?: string;
+  groupKey?: string;
+  revision?: string;
+  stage?: string;
+  transport?: string;
   kind: RecoveryIssueKind;
   severity: "info" | "warning" | "danger";
   title: string;

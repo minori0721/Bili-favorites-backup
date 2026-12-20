@@ -1,3 +1,7 @@
+import { storageIdentity } from '../../src/failure-diagnosis.js';
+import { runRecoveryBatch } from '../../src/scheduler/recovery-batch.js';
+import { diagnosedUpload } from '../../src/scheduler/diagnosed-recovery.js';
+import { actions as recoveryActions } from '../../src/recovery-policy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs/promises';
@@ -512,7 +516,9 @@ test('remote write rejection keeps scheduled read-only checks and finalizes when
   } finally { await f.close(); }
 });
 
-test('owned partial upload resumes only never-started pages from the unchanged download snapshot', async t => {
+for (const scenario of ['new', 'failed', 'exhausted', 'manual', 'changed', 'parent', 'permission'] as const)
+test(`owned partial upload checks missing page: ${scenario}`, async t => {
+  const attempts = scenario === 'new' ? 0 : scenario === 'exhausted' ? 6 : 3;
   const f = await fixture();
   try {
     await fs.writeFile(path.join(f.directory, 'p2.mp4'), 'second');
@@ -528,12 +534,37 @@ test('owned partial upload resumes only never-started pages from the unchanged d
     const session = f.transfer('partial-resume', true);
     f.sessions.ensureFile(session.id, { relativePath: 'p2.mp4', name: 'p2.mp4', expectedSize: 6 }, session.generation);
     const job = f.enqueue('partial-resume', { sessionId: session.id, sessionGeneration: session.generation, files: ['v.mp4', 'p2.mp4'] });
-    const service = f.assessment(async (_config, remote) => remote.endsWith('v.mp4') ? { status: 'verified' } : { status: 'missing', parentStatus: 'visible' });
+    const service = f.assessment(async (_config, remote) => remote.endsWith('v.mp4') ? { status: 'verified' }
+      : { status: 'missing', parentStatus: scenario === 'parent' && f.control.now === 301000 ? 'unknown' : 'visible' });
+    if (attempts) {
+      f.sessions.updateFile(session.id, 'p2.mp4', { status: 'failed', attempts }, session.generation);
+      f.jobs.wakeManualJob(job.id, {awaitingManualRecovery: false, resumeOnly: scenario === 'manual',
+        remoteErrorCode: scenario === 'permission' ? 'InvalidSessionKey' : undefined});
+      for (let i = 0; i < job.maxAttempts; i++) {
+        assert.ok(f.jobs.claimByDedupeKey(job.dedupeKey, 'worker'));
+        f.jobs.retry(job.id, 'worker', 'Internal Server Error', Date.now(), true);
+      }
+      assert.equal(f.jobs.findById(job.id)?.payload.resumeOnly, true);
+      for (const elapsed of [0, 5, 15]) {
+        f.control.now = 1000 + elapsed * 60_000;
+        const waiting = await service.assess(job.id, { allowAutomatic: true });
+        assert.equal(waiting.assessment?.kind, 'partial_remote_state');
+        assert.equal(waiting.candidateStarted, undefined);
+        assert.equal(f.control.dispatches, 0);
+      }
+      if (scenario === 'changed') await fs.writeFile(path.join(f.directory, 'p2.mp4'), 'longer replacement');
+      f.control.now = 1000 + 31 * 60_000;
+    }
     const result = await service.assess(job.id, { allowAutomatic: true });
+    if (scenario !== 'new' && scenario !== 'failed') {
+      assert.equal(result.resumed, undefined);
+      assert.equal(f.control.dispatches, 0);
+      return;
+    }
     assert.equal(result.resumed, true, JSON.stringify(result));
     assert.equal(f.jobs.findById(job.id)?.payload.allowReupload, false);
     assert.equal(f.sessions.getFile(session.id, 'v.mp4')?.putAcceptedAt, 100);
-    assert.equal(f.sessions.getFile(session.id, 'p2.mp4')?.attempts, 0);
+    assert.equal(f.sessions.getFile(session.id, 'p2.mp4')?.attempts, attempts);
   } finally { await f.close(); }
 });
 
@@ -549,5 +580,61 @@ test('partially visible owned PUTs keep read-only review and never create anothe
     const result = await service.assess(job.id, { allowAutomatic: true });
     assert.equal(result.assessment?.kind, 'partial_remote_state'); assert.ok(result.assessment.nextCheckAt);
     assert.equal(result.candidateStarted, undefined); assert.equal(result.resumed, undefined); assert.equal(f.control.dispatches, 0);
+  } finally { await f.close(); }
+});
+
+test('batch resume binds task revisions, directories and receipts before authorizing missing files', async t=>{
+  const f = await fixture();
+  try {
+    const stat = await fs.stat(path.join(f.directory,'v.mp4'));
+    const at = Math.ceil(Math.max(Date.now(),stat.mtimeMs,stat.ctimeMs));
+    t.mock.method(Date,'now',()=>at+1);
+    f.manifest.outputs[0].verifiedAt = new Date(at).toISOString();
+    f.writeManifest();
+    const scope = storageIdentity(testConfig());
+    const jobs = ['missing','accepted','different'].map(key=>{
+      const session = f.transfer(key,key==='accepted');
+      return f.enqueue(key,{sessionId:session.id, sessionGeneration:session.generation,
+        remotePath:key==='different'?'/elsewhere':'/archive', failureStorage:scope, failureCause:'capacity'});
+    });
+    const issues = ()=>jobs.map(job=>diagnosedUpload(job,{
+      id:'upload.'+job.id,kind:'manual_review',severity:'warning',title:'',summary:'',occurredAt:at,
+      protectedFacts:[],disposition:'action_required',availableActions:[recoveryActions.recheck()],safeDiagnostic:'{}',
+    },scope));
+    const [a,b,c] = issues();
+    assert.ok(a.groupKey);
+    assert.equal(a.groupKey,b.groupKey);
+    assert.notEqual(a.groupKey,c.groupKey);
+    const run = (targets:unknown)=>runRecoveryBatch({
+      jobs:f.jobs, sessions:f.sessions, locks:f.work.locks, config:()=>testConfig(), issues,
+      current:()=>true, eligible:()=>true, dispatch:()=>{ f.control.dispatches++; },
+      inspect:async()=>{f.control.inspections++; return {status:'missing',parentStatus:'visible'};},
+      recheck:async()=>assert.fail('unexpected recheck'),
+    },a.id,'resume_missing',targets);
+    for (const invalid of [[a,c],[a,a],[{...a,revision:'stale'}],[],[b]]) assert.equal((await run(invalid)).ok,false);
+    assert.equal(f.control.inspections,0);
+    const result = await run([a,b]);
+    assert.ok(result.ok);
+    assert.equal(result.processed,1);
+    assert.equal(result.skipped,1);
+    assert.equal(f.control.dispatches,1);
+    assert.deepEqual(f.jobs.findById(jobs[0].id)?.payload.reuploadAuthorizedFiles,['v.mp4']);
+    assert.equal(f.jobs.findById(jobs[1].id)?.status,'manual_wait');
+    assert.equal(f.jobs.findById(jobs[2].id)?.status,'manual_wait');
+  } finally { await f.close(); }
+});
+
+test('checking a capacity failure preserves manual resume unless a PUT was accepted', async ()=>{
+  const f = await fixture();
+  try {
+    for (const accepted of [false,true]) {
+      const key = 'capacity-'+accepted;
+      const session = f.transfer(key,accepted);
+      const job = f.enqueue(key,{sessionId:session.id,sessionGeneration:session.generation,failureCause:'capacity'});
+      const service = f.assessment(async()=>({status:'missing',parentStatus:'visible'}));
+      const result = await service.assess(job.id,{force:true,allowAutomatic:false});
+      assert.equal(result.assessment?.kind,accepted?'remote_visibility_timeout':'manual_review');
+      assert.equal(f.control.dispatches,0);
+    }
   } finally { await f.close(); }
 });

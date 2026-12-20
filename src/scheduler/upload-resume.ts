@@ -125,7 +125,7 @@ export function createUploadResumeService(deps: Dependencies) {
     }
 
     const woken = deps.jobStore.wakeManualJob(job.id, {
-      awaitingManualRecovery: false,
+      awaitingManualRecovery: false, exhaustedNormalUpload: undefined,
       allowReupload: false,
       reuploadAuthorizedFiles: allowReupload ? [...new Set(recoveryFiles)] : [],
       resumeOnly: true,

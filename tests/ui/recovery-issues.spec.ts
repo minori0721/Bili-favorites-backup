@@ -418,3 +418,24 @@ test("storage recovery opens settings and performs exactly one read-only draft c
   });
   expect(state.recoveryActionCount).toBe(0);
 });
+
+test('same cause actions send only selected revisions and automatic waits stay separate', async ({page,browserProblems})=>{
+  void browserProblems;
+  await openRecoveryCenter(page, 'storage', {queueBoardMode:'grouped'});
+  await (await revealControl(page,page.locator('.recovery-issue-row'))).click();
+  const picker = page.locator('.recovery-member');
+  await expect(picker.locator('option')).toHaveCount(2);
+  await picker.selectOption('upload.2');
+  await expect(page.locator('#recoveryIssuesDetail')).toContainText('测试视频 2');
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth)).toBe(false);
+  await (await revealControl(page,page.locator('.recovery-auto-switch'))).click();
+  await expect(page.locator('.recovery-issue-row')).toContainText('网盘今日流量已达上限');
+  await (await revealControl(page,page.locator('.recovery-issue-row'))).click();
+  await expect(page.getByRole('button',{name:'延后 1 小时'})).toBeVisible();
+  await (await revealControl(page,page.locator('.recovery-auto-switch'))).click();
+  await (await revealControl(page,page.locator('.recovery-issue-row'))).click();
+  await (await revealControl(page,page.getByRole('button',{name:'批量续传'}))).click();
+  const request = page.waitForRequest(r=>r.url().endsWith('/actions/resume_missing'));
+  await page.getByRole('button',{name:'确认执行'}).click();
+  expect((await request).postDataJSON()).toEqual({targets:[{id:'upload.1',revision:'rev1'},{id:'upload.2',revision:'rev2'}]});
+});

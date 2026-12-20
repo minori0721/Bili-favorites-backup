@@ -32,7 +32,7 @@ export function createTaskCenter(options: Options) {
   const buttons = modes.map(mode => ({mode, button:requireElement(document, '#log' + mode[0].toUpperCase() + mode.slice(1) + 'Btn', HTMLButtonElement)}));
   let logMode: LogMode = 'queue';
   let events: AbortController | null = null;
-  const snapshots = createQueueSnapshotResource({api,receive:snapshot=>{recovery.receive(snapshot.issues,snapshot.issueSummary);options.queueState({status:'ready',snapshot});},failed:()=>options.queueState({status:'error'})});
+  const snapshots = createQueueSnapshotResource({api,receive:snapshot=>{recovery.receive(snapshot.issues,snapshot.issueSummary,snapshot.backgroundRecoveries);options.queueState({status:'ready',snapshot});},failed:()=>options.queueState({status:'error'})});
   const logs = createLogController(logRoot, signal => api.silent('/api/queue/state', { signal }));
   const media = createMediaRetryDialog({root:requireElement(document,'#encodingRetryModal',HTMLElement),api,confirmAction,formatBytes,openModal,closeModal});
   const recovery = createRecoveryCenter({...options,queueSnapshots:snapshots,mediaRetry:media,boardActive:()=>logMode === 'queue'});

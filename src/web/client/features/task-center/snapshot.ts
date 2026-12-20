@@ -1,3 +1,4 @@
+import { isRecord } from '../../../../shared/api/value.js';
 import type { ApiClient } from '../../shared/api.js';
 import { parseQueueSnapshot, parseQueueIssueUpdate, type QueueSnapshot } from '../../../../shared/api/queue-snapshot.js';
 
@@ -67,7 +68,8 @@ export function createQueueSnapshotResource(dependencies:{api:ApiClient; receive
       if (!snapshot) throw new Error('任务中心尚未加载，请刷新后查看处理结果');
       // A GET started before this mutation completed may still describe the old issue list.
       cancel();
-      snapshot = {...snapshot, issues:update.issues, issueSummary:update.issueSummary};
+      snapshot = {...snapshot, backgroundRecoveries:isRecord(value) && typeof value.processed === 'number'
+        ? [] : snapshot.backgroundRecoveries, issues:update.issues, issueSummary:update.issueSummary};
       dependencies.receive(snapshot);
     },
     reset() { cancel(); snapshot = null; },

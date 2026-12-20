@@ -1,3 +1,4 @@
+import { readCause, causeLabel } from '../failure-diagnosis.js';
 import { mapQueueBoardTask, type Task, type QueueBoardItem, type QueueBoardPhase, type QueueBoardAction } from '../queue.js';
 import { UploadVerificationTask } from '../tasks.js';
 import type { StateManager } from '../state.js';
@@ -73,6 +74,7 @@ export function createQueueBoardProjection(deps: { metadata: StateManager['getVi
 
     const recoveryKind = String(assessment?.kind || "manual_review");
     const retry = parseEncodingRetryContext(payload.encodingRetry);
+    const quotaWait = job.status === 'retry_wait' && payload.dailyQuotaRetryAt === job.notBefore;
     const lifecycleDetail = payload.lifecycleState === "conflict_candidate"
       ? `正在生成隔离候选${Number.isInteger(Number(payload.verifiedPages)) && Number.isInteger(Number(payload.totalPages)) ? ` · 已确认 ${Number(payload.verifiedPages)}/${Number(payload.totalPages)} 个分P` : ""}`
       : payload.lifecycleState === "remote_visibility_wait"
@@ -80,7 +82,11 @@ export function createQueueBoardProjection(deps: { metadata: StateManager['getVi
         : payload.lifecycleState === "partial_upload"
           ? `部分分P已完成 · ${Number(payload.verifiedPages || 0)}/${Number(payload.totalPages || 0)}`
           : undefined;
-    const detail = automaticDownload ? '下载暂时失败，将按计划自动继续'
+    const cause = payload.awaitingManualRecovery && !isDownload && kind === 'upload' && !retryBusy
+      && ['manual_review','remote_write_rejected','partial_remote_state','remote_unknown','remote_permission','remote_unsupported','remote_connection'].includes(recoveryKind)
+      ? readCause(payload.failureCause) : undefined;
+    const detail = cause ? causeLabel(cause) : quotaWait ? job.lastError || '等待网盘额度恢复'
+      : automaticDownload ? '下载暂时失败，将按计划自动继续'
       : payload.awaitingManualRecovery
       ? uploadRecoverySummary(
         recoveryKind,
@@ -135,12 +141,12 @@ export function createQueueBoardProjection(deps: { metadata: StateManager['getVi
       actionRequired: Boolean(payload.awaitingManualRecovery && disposition !== "background"),
       lastError: job.lastError ? String(job.lastError) : undefined,
       awaitingManualRecovery: Boolean(payload.awaitingManualRecovery),
-      recoveryJobId: payload.awaitingManualRecovery ? String(job.id) : undefined,
+      recoveryJobId: quotaWait || payload.awaitingManualRecovery ? String(job.id) : undefined,
       recoveryDisposition: disposition,
       recoveryIssueId: payload.awaitingManualRecovery ? `${isDownload ? (kind === "quality_download" ? "quality" : "download") : kind.startsWith("quality_") ? "quality" : "upload"}.${job.id}` : undefined,
-      recoveryKind: payload.awaitingManualRecovery ? recoveryKind : undefined,
+      recoveryKind: cause ? 'diagnosed_upload' : payload.awaitingManualRecovery ? recoveryKind : undefined,
       recoveryActions,
-      lifecycleState: payload.lifecycleState ? String(payload.lifecycleState) : undefined,
+      lifecycleState: quotaWait ? 'daily_quota_wait' : payload.lifecycleState ? String(payload.lifecycleState) : undefined,
       verifiedPages: Number.isInteger(Number(payload.verifiedPages)) ? Number(payload.verifiedPages) : undefined,
       totalPages: Number.isInteger(Number(payload.totalPages)) ? Number(payload.totalPages) : undefined,
     });

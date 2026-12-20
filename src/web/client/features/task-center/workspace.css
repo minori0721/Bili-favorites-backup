@@ -128,6 +128,8 @@
     .recovery-protected-list li::before { content:'✓'; position:absolute; left:8px; color:#17877C; font-weight:900; }
     .recovery-primary-action { min-height:44px; padding:10px 16px; border:1px solid #198E84; border-radius:8px; background:#198E84; color:#FFF; font-weight:800; cursor:pointer; }
     .recovery-primary-action.danger-action { border-color:#B94747; background:#B94747; }
+    .recovery-auto-switch { margin-inline-start:auto; color:var(--ink); background:var(--glass-surface); padding:8px 12px; border:0; border-radius:9px; font-size:13px; cursor:pointer; white-space:nowrap; }
+    .recovery-member { display:block; width:100%; min-width:0; max-width:100%; font-size:14px; padding:10px; color:var(--ink); background:var(--glass-surface); border:1px solid var(--border); border-radius:8px; text-overflow:ellipsis; }
     .recovery-secondary-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
     .recovery-secondary-actions button,.recovery-copy-diagnostic { min-height:44px; padding:9px 13px; border:1px solid #BFD2CE; border-radius:8px; background:#FFF; color:#2B5D56; font-weight:700; cursor:pointer; }
     .recovery-safety-note { margin:0; padding:10px 12px; border:1px solid #DCE9E6; border-radius:8px; background:#F7FBFA; color:#3E5D57; font-size:12px; line-height:1.55; }

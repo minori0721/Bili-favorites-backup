@@ -3,6 +3,15 @@ export function computeDownloadStartDelayMs(random: () => number = Math.random) 
   return 3_000 + Math.min(3_000, Math.floor(Math.max(0, random()) * 3_001));
 }
 
+export function isDailyUploadQuota(code?: string) {
+  return /^(UserDayFlowOverLimited|DailyFlowLimitExceeded)$/i.test(code || '');
+}
+
+export function dailyUploadDelay(round: number, random: () => number) {
+  const hours = [1, 3, 6, 12][Math.min(round - 1, 3)];
+  return hours * 3_600_000 + Math.floor(random() * 300_000);
+}
+
 export const ISOLATED_DETERMINISTIC_UPLOAD_RETRY_MS = 6 * 60 * 60_000;
 
 export const UPLOAD_SESSION_RETRY_DELAYS_MS = [5 * 60_000, 10 * 60_000, 30 * 60_000];

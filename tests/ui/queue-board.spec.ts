@@ -16,6 +16,21 @@ const test = base.extend<{ browserProblems: string[] }>({
   },
 });
 
+test('daily quota offers only a targeted early retry', async ({ page, browserProblems }) => {
+  void browserProblems;
+  await page.request.post('/__test/reset', {data: {queueBoardMode: 'daily_quota'}});
+  await page.route('**/api/queue/recover', route => route.fulfill({json: {success: true, data: {resolved: 'quota_retry'}}}));
+  await page.goto('/?page=tasks');
+  const card = page.locator('.queue-card').filter({hasText: '网盘每日流量'});
+  await expect(card).not.toContainText('重试 0/3');
+  await expect(card.locator('.queue-recovery-actions button')).toHaveCount(1);
+  const sent = page.waitForRequest('**/api/queue/recover');
+  await card.getByRole('button', {name: '立即重试'}).click();
+  const data = (await sent).postDataJSON();
+  expect(data).toMatchObject({jobId: 'quota-job', allowReupload: false});
+  expect(data.quotaRetryAt).toBeGreaterThan(Date.now());
+});
+
 async function openBoard(page: Page) {
   await page.request.post("/__test/reset", { data: { queueBoardMode: "manual_wait" } });
   await page.route("https://fonts.googleapis.com/**", (route) => route.fulfill({

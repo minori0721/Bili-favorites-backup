@@ -13,6 +13,7 @@ import {parseRecoveryUploadItem} from '../../src/scheduler/upload-work.js';
 import {commitVerifiedTransfer} from '../../src/scheduler/verified-transfer.js';
 import {UploadCircuitBreaker} from '../../src/upload-health.js';
 import {taskUploadFailure} from '../../src/scheduler/task-failure.js';
+import {createQueueBoardProjection} from '../../src/scheduler/queue-board-projection.js';
 import {createUploadFailureHandler} from '../../src/scheduler/upload-failure.js';
 import {createTestDir, removeTestDir, testConfig} from '../helpers.js';
 
@@ -109,6 +110,94 @@ async function fixture(options: {hashReply?: HashReply; partial?: boolean; proof
     setOnHash(callback: () => void) {onHash = callback;}, invalidateRuntime() {generation++;},
     async close() {await remote.close(); state.close(); await removeTestDir(root);}};
 }
+
+function failureHandler(f: Awaited<ReturnType<typeof fixture>>, now: () => number, quota = false) {
+  const reject = () => assert.fail('unexpected upload failure branch');
+  return createUploadFailureHandler({jobStore: f.jobs, uploadCircuit: new UploadCircuitBreaker(),
+    downloadQueue: {poke() {}}, leaseOwner: f.owner, now, random: () => 0,
+    dispatchPersistentJobs() {}, handleEncodingRetryUploadError: reject,
+    recordUploadFailure: (_, error) => taskUploadFailure(error, '/target/p2.mp4'),
+    syncQualityUpgradeControl: reject, queueAutomaticQualityRecovery: reject,
+    markUploadTaskFailed: quota ? reject : () => {}, formatUploadFailureLog: () => '', startConflictCandidate: reject});
+}
+
+for (const status of [403, 500]) test(`ordinary HTTP ${status} does not trigger quota deferral`, async () => {
+  const f = await fixture({partial: true});
+  try {
+    let now = Date.now() + 5000;
+    const handler = failureHandler(f, () => now);
+    for (let attempt = 1; attempt <= f.job.maxAttempts; attempt++) {
+      handler(f.build(), {status, message: 'upload failed'});
+      const current = f.jobs.findById(f.job.id)!;
+      assert.equal(current.attempts, attempt);
+      assert.equal(current.payload.dailyQuotaRetryAt, undefined);
+      if (attempt === f.job.maxAttempts) {
+        assert.equal(current.status, 'failed');
+        assert.equal(Boolean(current.payload.exhaustedNormalUpload), status === 500);
+      } else {
+        now = current.notBefore;
+        assert.ok(f.jobs.claimByDedupeKey(f.job.dedupeKey, f.owner, 300000, now));
+      }
+    }
+  } finally {await f.close();}
+});
+
+for (const [remoteErrorCode, cause] of [['InsufficientStorage','capacity'],['InvalidSessionKey','grant']]) {
+  test('OpenList parks a repairable failure and preserves the driver cause: '+cause, async ()=>{
+    const f = await fixture({partial:true});
+    try {
+      failureHandler(f,Date.now)(f.build(),{status:500,remoteErrorCode});
+      const job = f.jobs.findById(f.job.id)!;
+      assert.equal(job.status,'manual_wait');
+      assert.equal(job.payload.failureCause,cause);
+      assert.ok(job.payload.failureStorage);
+      const card = createQueueBoardProjection({metadata:f.state.getVideoMetaBatch.bind(f.state)}).mapPersistentJobForBoard(job);
+      assert.equal(card.recoveryKind,'diagnosed_upload');
+      assert.deepEqual(f.state.getDatabase().db.prepare('SELECT cause,provider_code FROM failure_events').all(),
+        [{cause,provider_code:remoteErrorCode}]);
+      assert.deepEqual(f.remote.puts,[]);
+    } finally { await f.close(); }
+  });
+}
+
+test('daily quota defers only the affected upload across restarts without consuming attempts', async () => {
+  const f = await fixture({partial: true});
+  try {
+    let now = Date.now() + 5000;
+    const handler = failureHandler(f, () => now, true);
+    f.sessions.updateFile(f.session.id, 'v.mp4', {status: 'verified', putAcceptedAt: now}, f.session.generation);
+    const restarted = new PersistentJobStore(f.state.getDatabase(), {now: () => now});
+    for (const hours of [1, 3, 6, 12, 12]) {
+      handler(f.build(), {status: 500, remoteErrorCode: 'UserDayFlowOverLimited'});
+      const waiting = restarted.findById(f.job.id)!;
+      assert.equal(waiting.status, 'retry_wait');
+      assert.equal(waiting.attempts, 0);
+      const card = createQueueBoardProjection({metadata: f.state.getVideoMetaBatch.bind(f.state)}).mapPersistentJobForBoard(waiting);
+      assert.match(card.detail || '', /已确认 1\/2/);
+      const duplicate = restarted.enqueue({kind: 'upload', dedupeKey: f.job.dedupeKey, payload: {bvid: 'BVRESTART'}});
+      assert.equal(duplicate.notBefore, waiting.notBefore);
+      assert.deepEqual(duplicate.payload, waiting.payload);
+      assert.equal(card.lifecycleState, 'daily_quota_wait');
+      assert.equal(card.recoveryJobId, waiting.id);
+      assert.equal(card.nextActionAt, waiting.notBefore);
+      assert.equal(waiting.notBefore, now + hours * 3600000);
+      assert.equal(waiting.payload.sessionId, f.session.id);
+      assert.equal(restarted.wakeQuotaUpload(f.job.id, waiting.notBefore - 1), false);
+      if (hours === 6) {
+        assert.equal(restarted.wakeQuotaUpload(f.job.id, waiting.notBefore), true);
+        assert.equal(restarted.wakeQuotaUpload(f.job.id, waiting.notBefore), false);
+        assert.ok(restarted.claimByDedupeKey(f.job.dedupeKey, f.owner, 300000));
+        continue;
+      }
+      assert.ok(!restarted.claimByDedupeKey(f.job.dedupeKey, f.owner, 300000));
+      now = waiting.notBefore;
+      assert.ok(restarted.claimByDedupeKey(f.job.dedupeKey, f.owner, 300000));
+    }
+    const task = f.build(); await task.run();
+    assert.equal(task.result?.allVerified, true);
+    assert.deepEqual(f.remote.puts, ['/target/p2.mp4']);
+  } finally {await f.close();}
+});
 
 for (const resumeOnly of [false, true]) {
   test(`reclaimed production upload uses its saved fingerprint without another PUT or fabricated receipt: resumeOnly=${resumeOnly}`, async () => {

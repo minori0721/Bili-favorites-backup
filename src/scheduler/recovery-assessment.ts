@@ -1,3 +1,4 @@
+import { causeLabel, readCause } from '../failure-diagnosis.js';
 import path from 'node:path';
 import type { PersistentJobRecord } from '../database.js';
 import type { JobRepository } from '../repositories/jobs.js';
@@ -447,26 +448,35 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
       const verifiedCount = results.filter((item) => item.status === "verified").length;
       const missingCount = results.filter((item) => item.status === "missing").length;
       if (mismatch || (verifiedCount > 0 && missingCount > 0)) {
-        if (!mismatch && local.status === 'available' && options.allowAutomatic
+        const ownedPartial = !mismatch && results.every(item => item.status === 'missing' || Boolean(item.file.putAcceptedAt));
+        const attempted = results.find(item => item.status === 'missing' && item.file.attempts > 0);
+        const acceptedButMissing = results.some(item => item.status === 'missing' && item.file.putAcceptedAt);
+        const fileName = path.basename((mismatch || attempted || results.find(item => item.status === 'missing'))?.file.name || '');
+        // A lost response can precede delayed visibility. Only count repeated
+        // observations of the same failed page, never a different attempt.
+        const parentVisible = results.every(item => item.status !== 'missing' || item.parentStatus === 'visible');
+        const prior = parentVisible && previous?.kind === 'partial_remote_state' && previous.fileName === fileName
+          && previous.uploadAttempts === attempted?.file.attempts ? previous : null;
+        const observation = ownedPartial && parentVisible ? recordRemoteVisibilityObservation(prior, deps.now()) : undefined;
+        if (ownedPartial && !acceptedButMissing && (!attempted || observation?.actionRequired)
+          && local.status === 'available' && options.allowAutomatic
           && canResumePartialUpload(job, local.session, results) && deps.resumeUpload(job)) {
           return { changed: true, resumed: true };
         }
-        // Files already acknowledged by this session are pending visibility, not a new version.
-        const ownedPartial = !mismatch && results.every(item => item.status === 'missing' || Boolean(item.file.putAcceptedAt))
-          && results.some(item => item.status === 'missing' && Boolean(item.file.putAcceptedAt));
-        const observation = ownedPartial ? recordRemoteVisibilityObservation(previous, deps.now()) : undefined;
         const assessment: RecoveryAssessment = {
           kind: mismatch ? "remote_size_conflict" : "partial_remote_state",
           checkedAt: deps.now(),
           ...(observation ? { nextCheckAt: observation.nextCheckAt, firstObservedAt: observation.firstObservedAt,
             lastObservedAt: observation.lastObservedAt, consecutiveObservations: observation.consecutiveObservations } : {}),
+          ...(ownedPartial && !parentVisible ? { nextCheckAt: deps.now() + RECOVERY_AUTOMATION_INTERVAL_MS } : {}),
           localStatus: local.status,
           remoteStatus: mismatch ? "mismatch" : "mixed",
-          fileName: path.basename(mismatch?.file.name || results.find((item) => item.status !== "verified")?.file.name || ""),
+          fileName, uploadAttempts: attempted?.file.attempts,
           expectedSize: mismatch?.file.expectedSize,
           observedSize: mismatch?.remoteSize,
           summary: mismatch
             ? "远端存在同名但大小不同的文件，系统没有覆盖或删除它。"
+            : ownedPartial && !acceptedButMissing ? "部分分 P 未上传完成，正在复核缺失文件，已确认的分 P 将保留。"
             : ownedPartial ? "本次上传的部分分P暂不可见，继续低频只读复核，已成功分P不会重复上传。"
               : "多分P远端状态不一致，系统没有重复上传或删除任何文件。",
         };
@@ -502,6 +512,16 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
         const parentVisible = results.length > 0
           && results.every((item) => item.status === "missing" && item.parentStatus === "visible");
         const uploadAttempts = Math.max(...local.files.map((file) => Number(file.attempts || 0)), 0);
+        const cause = readCause(payload.failureCause);
+        if (cause && ['capacity','grant','permission','proxy','path','disk','name','length','flow'].includes(cause)
+          && local.status === 'available' && parentVisible && local.files.every(file => !file.putAcceptedAt && file.status !== 'verified' && file.status !== 'awaiting_remote')) {
+          // A readable directory cannot establish that writes are working again.
+          const assessment: RecoveryAssessment = {
+            kind:'manual_review', checkedAt:deps.now(), localStatus:local.status,
+            remoteStatus:'missing', uploadAttempts, summary:causeLabel(cause),
+          };
+          return {changed:update(assessment), assessment};
+        }
         const priorWriteEvidence = previous?.writeEvidence === "target_missing_parent_visible"
           || (payload.remoteWriteEvidence === "target_missing_parent_visible");
         if (local.status === "available" && parentVisible && (priorWriteEvidence || uploadAttempts >= 2)) {

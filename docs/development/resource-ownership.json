@@ -855,6 +855,8 @@
       "resourceSymbols": [
         "recoveryIssuePollTimer",
         "recoveryIssueRequestInFlight",
+        "automatic",
+        "showAutomatic",
         "recoveryIssueState",
         "recoveryChoiceDialogState",
         "actionRequests",

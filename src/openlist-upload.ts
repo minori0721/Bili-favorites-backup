@@ -1,3 +1,4 @@
+import { providerCode } from './failure-diagnosis.js';
 import http from "node:http";
 import https from "node:https";
 import type { Readable } from "node:stream";
@@ -38,7 +39,10 @@ async function request(config: RemoteStorageConfig, body: Buffer | Readable, hea
       });
       res.on("end", () => {
         const httpCode = res.statusCode || 502;
-        if (httpCode !== 200) return reject(failure(httpCode, "OpenList 请求失败 HTTP " + httpCode));
+        if (httpCode !== 200) {
+          const code = !login && /json/i.test(res.headers['content-type'] || '') ? providerCode(Buffer.concat(chunks).toString()) : undefined;
+          return reject(failure(httpCode, "OpenList 请求失败 HTTP " + httpCode, code));
+        }
         let result;
         try { result = JSON.parse(Buffer.concat(chunks).toString()); }
         catch { return reject(failure(502, "OpenList 未返回有效 JSON")); }
@@ -46,7 +50,7 @@ async function request(config: RemoteStorageConfig, body: Buffer | Readable, hea
           const status = Number.isInteger(result?.code) && result.code >= 400 && result.code <= 599 ? result.code : 502;
           const message = String(result?.message || "");
           if (!login && status === 403 && message === "file exists") return resolve({ exists: true });
-          const code = /\b(UserDayFlowOverLimited|UserFlowOverLimited|InsufficientStorage|NoEnoughSpace|InvalidSessionKey|RequestTooFrequently|EmojiArgumentError)\b/i.exec(message)?.[1];
+          const code = login ? undefined : providerCode(message);
           const summary = login ? "OpenList 登录失败，请检查账号和登录方式"
             : status === 403 ? "OpenList 拒绝写入，请检查账号权限"
             : status === 401 ? "OpenList 登录已失效"

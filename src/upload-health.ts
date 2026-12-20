@@ -1,3 +1,4 @@
+import { knownCode, providerCode } from './failure-diagnosis.js';
 import { safeErrorSummary, sanitizeDiagnosticText } from "./diagnostics.js";
 
 function fields(value: unknown): Record<string, unknown> {
@@ -145,6 +146,7 @@ export function extractSafeUploadResponseHeaders(input: unknown) {
 }
 
 function isSafeProviderCode(value: unknown) {
+  if (knownCode(value)) return true;
   const code = String(value || "").trim();
   return /^[A-Za-z][A-Za-z0-9_.-]{1,80}$/.test(code)
     && !NETWORK_CODES.has(code.toUpperCase());
@@ -159,7 +161,9 @@ export function extractRemoteErrorCode(input: unknown) {
   const carriedCode = [error?.remoteErrorCode, error?.providerErrorCode, error?.errorCode]
     .find((value) => isSafeProviderCode(value));
   const value = headerCode ?? carriedCode;
-  return value ? String(value).trim().slice(0, 81) : undefined;
+  if (value) return knownCode(value) || String(value).trim().slice(0, 81);
+  const body = error.responseBody ?? error.body;
+  return typeof body === 'string' || Buffer.isBuffer(body) ? providerCode(body.toString()) : undefined;
 }
 
 function uploadErrorDetails(input: unknown) {
