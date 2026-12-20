@@ -352,7 +352,7 @@ app.get("/api/config", async (_request, response) => {
   pollIntervalMinutes: 5,
   perVideoDelaySeconds: 0,
   uploadLayout: "user-folder-video",
-  alistUrl: "http://alist:5244",
+  alistUrl: "http://openlist:5244",
   alistBrowserUrl: "",
   alistUsername: "",
   alistPassword: "",

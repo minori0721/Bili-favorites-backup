@@ -143,6 +143,16 @@ test("task queue enforces its high-water size and batch admission", () => {
   assert.equal(queue.addTask(new IdleTask("five")), false);
 });
 
+test('new installs use OpenList over WebDAV and preserve configured storage endpoints', () => {
+  const defaults = normalizeLoadedConfig({});
+  assert.equal(defaults.alistUrl, 'http://openlist:5244');
+  assert.equal(defaults.uploadTransport, 'webdav');
+  for (const alistUrl of ['http://alist:5244', 'https://storage.example.org/list']) {
+    const loaded = normalizeLoadedConfig(decodeStoredConfig({ alistUrl }));
+    assert.equal(loaded.alistUrl, alistUrl);
+  }
+});
+
 test("queue prefetch setting validates its range and migrates the legacy name", () => {
   assert.equal(validateConfig({ queuePrefetchLimit: 25 }), null);
   assert.match(String(validateConfig({ queuePrefetchLimit: 4 })), /between 5 and 100/);

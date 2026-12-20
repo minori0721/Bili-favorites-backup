@@ -411,7 +411,7 @@ test("storage recovery opens settings and performs exactly one read-only draft c
   const state = await page.request.get("/__test/state").then((response) => response.json());
   expect(state.storageCheckCount).toBe(1);
   expect(state.storageCheckBody).toEqual({
-    alistUrl: "http://alist:5244",
+    alistUrl: "http://openlist:5244",
     alistUsername: "",
     alistPassword: "",
     alistDest: "/archive",

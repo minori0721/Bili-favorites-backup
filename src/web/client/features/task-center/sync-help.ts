@@ -16,7 +16,7 @@ export function createSyncHelp(dependencies:{root:ParentNode;open(modal:HTMLElem
         content.innerHTML = '<div class="help-card-grid">' +
           '<div class="help-card"><strong>立即同步</strong><div>现在就看一眼你选中的收藏夹，有新视频就放进下载和上传队列。适合平时日常更新。</div></div>' +
           '<div class="help-card"><strong>状态对账（仅远端存储）</strong><div>不重新翻 B 站收藏夹，主要检查程序记录过的网盘文件还在不在。适合怀疑网盘文件被移动或删除时使用。</div></div>' +
-          '<div class="help-card"><strong>全量扫描并对账</strong><div>从头更完整地扫描收藏夹，并检查 AList / OpenList 远端状态。最全面但更慢，请求也更多。</div></div>' +
+          '<div class="help-card"><strong>全量扫描并对账</strong><div>从头更完整地扫描收藏夹，并检查 OpenList / AList 远端状态。最全面但更慢，请求也更多。</div></div>' +
           '</div>';
         return;
       }

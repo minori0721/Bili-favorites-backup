@@ -156,10 +156,11 @@ test("dangerous dialogs keep the safe action on the left and the destructive act
     const cancel = footer.querySelector<HTMLElement>("#accountRemovalCancelBtn")!.getBoundingClientRect();
     const submit = footer.querySelector<HTMLElement>("#accountRemovalSubmitBtn")!.getBoundingClientRect();
     const style = getComputedStyle(footer);
-    return { cancelLeft: cancel.left, submitLeft: submit.left, justify: style.justifyContent };
+    const contentRight = footer.getBoundingClientRect().right - parseFloat(style.borderRightWidth) - parseFloat(style.paddingRight);
+    return { cancelRight: cancel.right, submitLeft: submit.left, rightGap: contentRight - submit.right };
   });
-  expect(positions.cancelLeft).toBeLessThan(positions.submitLeft);
-  expect(positions.justify).toBe("flex-end");
+  expect(positions.cancelRight).toBeLessThanOrEqual(positions.submitLeft);
+  expect(Math.abs(positions.rightGap)).toBeLessThan(1);
 });
 
 test("mobile standard dialogs stay inside the viewport with a reachable sticky footer", async ({ page, browserProblems }) => {

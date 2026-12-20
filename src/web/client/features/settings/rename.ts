@@ -239,7 +239,7 @@ export function createRename(dependencies: {
         confirming = true;
         let confirmed = false;
         try {
-            confirmed = await dependencies.confirm({ title: '确认远端重命名', message: '将重命名 ' + ids.length + ' 个远端文件。', detail: '此操作会修改 AList / OpenList 网盘文件名。建议确认预览列表无误后再继续。', confirmText: '确认重命名', trigger: executeButton });
+            confirmed = await dependencies.confirm({ title: '确认远端重命名', message: '将重命名 ' + ids.length + ' 个远端文件。', detail: '此操作会修改 OpenList / AList 网盘文件名。建议确认预览列表无误后再继续。', confirmText: '确认重命名', trigger: executeButton });
         }
         finally {
             if (token === generation)

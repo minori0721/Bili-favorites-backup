@@ -34,7 +34,7 @@ BFB_DEBUG_LOG_MAX_MIB=256
 
 ```bash
 docker compose logs --since=30m app
-docker compose logs --tail=200 alist
+docker compose logs --tail=200 openlist
 ```
 
-先区分错误来自B站、BBDown/aria2、BFB调度器还是 AList / OpenList WebDAV，再决定处理方向。
+先区分错误来自B站、BBDown/aria2、BFB调度器还是 OpenList / AList WebDAV，再决定处理方向。

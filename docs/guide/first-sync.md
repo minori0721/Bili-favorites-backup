@@ -7,7 +7,7 @@
 1. 保持下载并发`1`、单视频分P间隔`15秒`。
 2. 先选择一个较小收藏夹，确认下载、上传与远端确认完整跑通。
 3. 在队列看板观察“待下载 → 下载中 → 待上传 → 上传中”。
-4. 打开 AList 或 OpenList，确认目标目录出现文件。
+4. 打开 OpenList 或 AList，确认目标目录出现文件。
 5. 等页面从“已上传·确认中”变为最终“已备份”。
 
 ## 三种同步动作
@@ -24,4 +24,4 @@
 
 使用 WebDAV 或 [OpenList 原生同步上传](../alist/openlist) 时，存储端接收文件后可能会短暂显示“已上传·确认中”。BFB会异步检查远端精确路径与大小；所有目标都确认后，才把关系标记为最终完成并清理本地成品。
 
-接下来可以配置[内置 AList](../alist/built-in)、[接入 OpenList](../alist/openlist)，或先了解[整体运行流程](../features/workflow)。
+接下来可以配置[内置 OpenList](../alist/built-in)、[接入 OpenList](../alist/openlist)，或先了解[整体运行流程](../features/workflow)。

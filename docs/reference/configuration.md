@@ -21,13 +21,13 @@
 
 `queuePrefetchLimit`只限制内存领取的持久任务数量，不限制SQLite中可以保存的待办总数。
 
-## AList / OpenList
+## OpenList / AList
 
 | 配置 | 默认值 | 说明 |
 | --- | --- | --- |
-| 内部通信地址 | `http://alist:5244` | 必须是 HTTP 或 HTTPS URL；可以填写 AList 或 OpenList 的 WebDAV 基础地址，BFB 会自动访问其 `/dav` 路径 |
+| 内部通信地址 | `http://openlist:5244` | 必须是 HTTP 或 HTTPS URL；可以填写 OpenList 或 AList 的 WebDAV 基础地址，BFB 会自动访问其 `/dav` 路径 |
 | 网页访问地址 | 空 | 可选；用于“在网盘中查看”，支持反向代理基础路径，禁止凭据、查询串和片段，推荐 HTTPS |
-| 用户名 | `admin` | AList/OpenList WebDAV账号 |
+| 用户名 | `admin` | OpenList/AList WebDAV账号 |
 | 密码 | 空 | 保存后不在日志输出 |
 | 目标目录 | `/bili-backup/videos` | 必须以`/`开头；已有归档时修改请使用“迁移归档路径” |
 | 上传方式（仅开发版） | WebDAV | `uploadTransport` 可选 `webdav` 或 `openlist`。使用 [OpenList 原生同步上传](../alist/openlist) 时仍需 WebDAV 权限 |

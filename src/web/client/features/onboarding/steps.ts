@@ -18,7 +18,7 @@ export function guideSteps(root: Document, kind: GuideKind, hasAccounts: boolean
     step('body > main > .workspace-rail [data-workspace-page="library"]', '在归档库查看结果', '浏览已归档的视频，按来源筛选和播放。删除时会核对其他来源是否还在使用同一份文件。'),
   ];
   if (kind === 'storage') return [
-    step('#alistUrl', '填写内部通信地址', '填写 BFB 容器能够访问的 AList / OpenList 地址。远端网页访问地址是另一个选填项，两者用途不同。'),
+    step('#alistUrl', '填写内部通信地址', '填写 BFB 容器能够访问的 OpenList / AList 地址。远端网页访问地址是另一个选填项，两者用途不同。'),
     step('#alistUsername', '填写远端账号', '填写有权访问目标目录的 WebDAV 用户名，按远端实际要求设置。'),
     step('#alistPassword', '填写远端密码', '填写对应的 WebDAV 密码。引导不会读取或保存你的输入；修改后需要由你点击保存。'),
     step('#alistDest', '选择归档目录', '填写远端存储中的目标目录。已有归档需要改位置时，请使用路径迁移功能。'),

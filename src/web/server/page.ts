@@ -288,8 +288,8 @@ function getSettingsSection() {
 
       </div></details>
       <details class="settings-fold" id="storageSettings"><summary>远端存储与播放</summary><div class="settings-grid">
-        <div class="field-full"><label for="alistUrl">远端内部通信地址</label><input id="alistUrl" type="text" placeholder="例如: http://alist:5244 或 http://openlist:5244" autocomplete="off" aria-describedby="alistUrlHint" /><p class="muted field-hint" id="alistUrlHint">填写 BFB 能访问的 AList 或 OpenList 服务地址，用于连接远端存储。</p></div>
-        <div class="field-full"><label for="alistBrowserUrl">远端网页访问地址</label><input id="alistBrowserUrl" type="url" placeholder="例如: https://alist.example.com 或 https://openlist.example.com" autocomplete="off" aria-describedby="alistBrowserUrlHint" /><p class="muted field-hint" id="alistBrowserUrlHint">用于播放器中的“在网盘中查看”入口；留空则不显示。支持 AList 和 OpenList 的网页地址。</p></div>
+        <div class="field-full"><label for="alistUrl">远端内部通信地址</label><input id="alistUrl" type="text" placeholder="例如: http://openlist:5244" autocomplete="off" aria-describedby="alistUrlHint" /><p class="muted field-hint" id="alistUrlHint">内置 OpenList 使用 http://openlist:5244，外接服务填写 BFB 能访问的地址。</p></div>
+        <div class="field-full"><label for="alistBrowserUrl">远端网页访问地址</label><input id="alistBrowserUrl" type="url" placeholder="例如: https://openlist.example.com" autocomplete="off" aria-describedby="alistBrowserUrlHint" /><p class="muted field-hint" id="alistBrowserUrlHint">用于播放器中的“在网盘中查看”入口；留空则不显示。支持 OpenList 和 AList 的网页地址。</p></div>
         <div><label for="alistUsername">远端账号（WebDAV 用户名）</label><input id="alistUsername" type="text" placeholder="例如: admin" autocomplete="off" /></div>
         <div><label for="alistPassword">远端密码（WebDAV 密码）</label><input id="alistPassword" type="password" placeholder="密码" autocomplete="new-password" /></div>
         <div class="field-full"><label for="alistDest">目标存储路径</label><input id="alistDest" type="text" placeholder="例如: /阿里云盘/bili-backup/videos" aria-describedby="alistDestHint" /><p class="muted field-hint" id="alistDestHint">已有归档时请使用“迁移归档路径”，系统会复核路径与存储身份、复制并确认新目录，旧目录不会自动删除。</p></div>
@@ -382,7 +382,7 @@ function getSettingsSection() {
         <div><label for="downloadLimitMBps">下载总限速（MB/s）</label><input id="downloadLimitMBps" type="number" min="0" max="10000" step="any" aria-describedby="transferLimitHint" /></div>
         <div><label for="uploadLimitMBps">上传总限速（MB/s）</label><input id="uploadLimitMBps" type="number" min="0" max="10000" step="any" aria-describedby="transferLimitHint uploadLimitHint" /></div>
         <p class="muted field-hint field-full" id="transferLimitHint">0 表示不限速；同方向的备份任务共用额度，保存后也会调整正在传输的任务。</p>
-        <p class="muted field-hint field-full" id="uploadLimitHint">上传限速控制本程序发往 AList / OpenList 的速度；如需限制网盘上传带宽，请同时设置存储服务的服务端上传限速。</p>
+        <p class="muted field-hint field-full" id="uploadLimitHint">上传限速控制本程序发往 OpenList / AList 的速度；如需限制网盘上传带宽，请同时设置存储服务的服务端上传限速。</p>
         <div class="field-full"><label for="uploadFileIntervalSeconds">远端文件上传间隔（秒）</label><input id="uploadFileIntervalSeconds" type="number" min="0" max="120" step="1" aria-describedby="uploadFileIntervalHint" /><p class="muted field-hint" id="uploadFileIntervalHint">全局限制实际 PUT 的启动频率；远端预检和已存在文件跳过不等待，0 表示关闭。</p></div>
         <div class="field-full"><label for="queuePrefetchLimit">任务预取上限</label><input id="queuePrefetchLimit" type="number" min="5" max="100" /></div>
         <div><label for="remoteVerifyConcurrency">远端对账并发数</label><input id="remoteVerifyConcurrency" type="number" min="1" max="100" /></div>
@@ -730,7 +730,7 @@ function getModals() {
   <div class="modal" id="renamePreviewModal" aria-labelledby="renamePreviewModalTitle">
     <div class="panel panel-xl">
       <h2 id="renamePreviewModalTitle">检查旧命名文件</h2>
-      <p class="muted">先预览会改哪些远端文件。只有勾选并二次确认后，才会真正修改 AList / OpenList 网盘文件名。</p>
+      <p class="muted">先预览会改哪些远端文件。只有勾选并二次确认后，才会真正修改 OpenList / AList 网盘文件名。</p>
       <div id="renamePreviewSummary" class="muted"></div>
       <div class="row preview-actions">
         <button id="renameSelectAllBtn" class="ghost" type="button">全选</button>
@@ -839,7 +839,7 @@ function getModals() {
     <div class="panel panel-lg">
       <h2 id="pathMigrationModalTitle">迁移归档路径</h2>
       <div class="path-migration-body">
-      <p class="muted">系统会在同一 AList / OpenList 挂载存储内复制整个旧目录，包括空目录、<code>_history</code> 和未登记文件。开始前复核路径与存储身份，复制实际文件时核实 COPY 结果，不覆盖目标；切换后旧目录仍保留。</p>
+      <p class="muted">系统会在同一 OpenList / AList 挂载存储内复制整个旧目录，包括空目录、<code>_history</code> 和未登记文件。开始前复核路径与存储身份，复制实际文件时核实 COPY 结果，不覆盖目标；切换后旧目录仍保留。</p>
       <div class="settings-grid">
         <div><label for="pathMigrationSource">当前归档路径</label><input id="pathMigrationSource" type="text" readonly /></div>
         <div><label for="pathMigrationDestination">新归档路径</label><input id="pathMigrationDestination" type="text" placeholder="例如: /阿里云盘/bili-backup-2" /></div>
@@ -866,7 +866,7 @@ function getModals() {
       <h2 id="cleanupHelpModalTitle">清理说明</h2>
       <p class="muted">清理前，先看看各项目的作用和影响。</p>
       <div id="cleanupHelpContent" class="cleanup-help-list"></div>
-      <p class="muted help-note">升级、重建或删除容器本身，不需要先清理项目数据。请保留宿主机挂载的 <code>data</code> 和 <code>temp</code>。只有确定彻底卸载并销毁本地记录时，才使用“选择全部本地数据”；远端网盘视频仍会保留。内置 AList 和外接 OpenList 的数据需分别核对，不属于普通容器升级清理。</p>
+      <p class="muted help-note">升级、重建或删除容器本身，不需要先清理项目数据。请保留宿主机挂载的 <code>data</code> 和 <code>temp</code>。只有确定彻底卸载并销毁本地记录时，才使用“选择全部本地数据”；远端网盘视频仍会保留。内置 OpenList 和外接存储服务 的数据需分别核对，不属于普通容器升级清理。</p>
       <div class="row modal-actions">
         <button id="closeCleanupHelpBtn" class="ghost full-width" type="button">知道了</button>
       </div>

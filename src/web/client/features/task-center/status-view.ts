@@ -127,7 +127,7 @@ export function createQueueStatusView(dependencies:{root:Document;formatDateTime
       }
       const retryText = uploadHealth.retryAt ? formatDateTime(uploadHealth.retryAt) : '等待调度';
       const modeText = uploadHealth.state === 'half_open' ? '正在进行单任务探测' : '将在 ' + retryText + ' 探测恢复';
-      el.textContent = '上传后端异常，下载已暂停：' + (uploadHealth.reason || 'AList / OpenList 上传暂不可用') + '；' + modeText + '。认证异常不会自动清理待补传本地文件。';
+      el.textContent = '上传后端异常，下载已暂停：' + (uploadHealth.reason || 'OpenList / AList 上传暂不可用') + '；' + modeText + '。认证异常不会自动清理待补传本地文件。';
     }
 
     function renderDownloadApiHealthStatus(parent: HTMLElement, downloadApiHealth: QueueStatus['downloadApiHealth']) {

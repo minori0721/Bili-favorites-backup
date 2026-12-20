@@ -10,7 +10,9 @@
 
 ## 创建 Compose 文件
 
-下面的 Compose 同时运行 BFB 和固定版本 AList。先创建空目录，在其中保存`docker-compose.yml`。这份内置示例仍使用 AList；如果你已经运行 OpenList，请只部署 `app` 服务，再按[接入 OpenList](../alist/openlist)填写 WebDAV 地址和权限。
+新安装推荐使用 OpenList。创建空目录，将下面的内容保存为 `docker-compose.yml`。已有存储服务可[单独部署 BFB](../alist/existing)。
+
+已有 AList 的用户请保留原 Compose 和 `./alist`，只更新 `app` 服务。新模板不会迁移旧挂载，请勿把 AList 数据目录直接挂给 OpenList。
 
 ```yaml
 services:
@@ -21,32 +23,44 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - ADMIN_USER=${ADMIN_USER:-admin}
-      - ADMIN_PASS=${ADMIN_PASS:-please-change-admin-pass}
-      - SESSION_SECRET=${SESSION_SECRET:-please-change-session-secret}
-      - ALLOW_COOKIE_EXPORT=${ALLOW_COOKIE_EXPORT:-false}
-      - TRUST_PROXY=${TRUST_PROXY:-false}
-      - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASS: ${ADMIN_PASS:?请在.env中设置ADMIN_PASS}
+      SESSION_SECRET: ${SESSION_SECRET:?请在.env中设置SESSION_SECRET}
+      ALLOW_COOKIE_EXPORT: "false"
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
     volumes:
       - ./data:/app/data
       - ./temp:/app/temp
-      - ./alist:/app/alist:ro
     depends_on:
-      - alist
+      - openlist
 
-  alist:
-    image: xhofe/alist:v3.61.0
-    container_name: bili-favorites-backup-alist
+  openlist-init:
+    image: openlistteam/openlist:v4.2.10
+    network_mode: none
+    user: "0:0"
+    command: ["chown", "1001:1001", "/opt/openlist/data"]
+    volumes: &openlist-volumes
+      - type: volume
+        source: openlist_data
+        target: /opt/openlist/data
+        volume:
+          nocopy: true
+
+  openlist:
+    image: openlistteam/openlist:v4.2.10
     restart: unless-stopped
+    depends_on:
+      openlist-init:
+        condition: service_completed_successfully
     ports:
       - "5244:5244"
     environment:
-      - PUID=0
-      - PGID=0
-      - UMASK=022
-      - ALIST_ADMIN_PASSWORD=${ALIST_ADMIN_PASSWORD:-please-change-alist-pass}
-    volumes:
-      - ./alist:/opt/alist/data
+      OPENLIST_ADMIN_PASSWORD: ${OPENLIST_ADMIN_PASSWORD:?请在.env中设置OPENLIST_ADMIN_PASSWORD}
+    volumes: *openlist-volumes
+
+volumes:
+  openlist_data:
 ```
 
 ## 设置密码
@@ -56,10 +70,10 @@ services:
 ```dotenv
 ADMIN_PASS=换成独立的强密码
 SESSION_SECRET=换成足够长的随机字符串
-ALIST_ADMIN_PASSWORD=换成另一个强密码
+OPENLIST_ADMIN_PASSWORD=换成另一个强密码
 ```
 
-不要提交或公开`.env`。如果确实需要网页导出B站Cookie，再显式设置`ALLOW_COOKIE_EXPORT=true`。
+不要提交或公开 `.env`。如需网页导出 B 站 Cookie，将 Compose 中的 `ALLOW_COOKIE_EXPORT` 改为 `"true"`。
 
 ::: warning 反向代理部署与更新提醒
 直接通过 IP 或域名使用 HTTP 时，保持 `TRUST_PROXY=false`、`COOKIE_SECURE=false`。通过宝塔 / Nginx 的 HTTPS 反向代理访问时，必须将 `TRUST_PROXY` 设置为 BFB 实际收到连接的代理 IP 或网段，并设置 `COOKIE_SECURE=true`；Docker 中的连接来源可能是桥接网关，不能直接猜成 `127.0.0.1`。
@@ -78,7 +92,9 @@ docker compose ps
 访问：
 
 - BFB：`http://服务器地址:3000`
-- AList：`http://服务器地址:5244`
+- OpenList：`http://服务器地址:5244`
+
+在 `http://服务器地址:5244` 用 `admin` 和 `OPENLIST_ADMIN_PASSWORD` 登录 OpenList，添加网盘。为 BFB 创建专用账号，授予目标目录的 WebDAV 读取、管理、创建目录和上传权限。 回到 BFB 填写 `http://openlist:5244` 和专用账号，详见[首次连接](../alist/built-in)。
 
 首次拉取可能受Docker Hub网络质量影响。如果出现超时，先看[Docker Hub拉取超时](../troubleshooting/docker-hub)。
 

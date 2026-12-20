@@ -1,6 +1,6 @@
-# 接入已有 AList / OpenList
+# 接入已有 OpenList / AList
 
-已有 AList 或 OpenList 时，只部署 app 服务，并在 BFB 全局设置中填写远端 WebDAV 可达地址、账号、密码和目标目录。配置字段名仍保留 `alistUrl` 等历史名称，以兼容已有配置。
+已有 OpenList 或 AList 时，只部署 app 服务，并在 BFB 全局设置中填写远端 WebDAV 可达地址、账号、密码和目标目录。配置字段名仍保留 `alistUrl` 等历史名称，以兼容已有配置。
 
 ```yaml
 services:
@@ -11,12 +11,12 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - ADMIN_USER=${ADMIN_USER:-admin}
-      - ADMIN_PASS=${ADMIN_PASS:-please-change-admin-pass}
-      - SESSION_SECRET=${SESSION_SECRET:-please-change-session-secret}
-      - ALLOW_COOKIE_EXPORT=${ALLOW_COOKIE_EXPORT:-false}
-      - TRUST_PROXY=${TRUST_PROXY:-false}
-      - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASS: ${ADMIN_PASS:?请在.env中设置ADMIN_PASS}
+      SESSION_SECRET: ${SESSION_SECRET:?请在.env中设置SESSION_SECRET}
+      ALLOW_COOKIE_EXPORT: "false"
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
     volumes:
       - ./data:/app/data
       - ./temp:/app/temp
@@ -24,7 +24,7 @@ services:
 
 ## 地址怎么填
 
-- 同一 Docker 网络：优先使用服务名，例如 `http://alist:5244` 或 `http://openlist:5244`。
+- 同一 Docker 网络：优先使用服务名，例如 `http://openlist:5244` 或 `http://alist:5244`。
 - 同一局域网：例如`http://192.168.1.100:5244`。
 - 公网或反向代理：使用真实HTTPS地址，并确认WebDAV方法未被代理拦截。
 

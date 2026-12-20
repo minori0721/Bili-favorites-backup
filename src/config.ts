@@ -94,7 +94,7 @@ const defaultConfig: AppConfig = {
   perVideoDelaySeconds: 15,
   uploadLayout: "user-folder-video",
   uploadTransport: "webdav",
-  alistUrl: "http://alist:5244",
+  alistUrl: "http://openlist:5244",
   alistBrowserUrl: "",
   alistUsername: "admin",
   alistPassword: "",

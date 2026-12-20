@@ -1,10 +1,12 @@
 # 更新镜像
 
+已有 AList 的用户请保留原 Compose 和 `./alist`，只更新 `app` 服务。新模板不会迁移旧挂载，请勿把 AList 数据目录直接挂给 OpenList。
+
 稳定版使用`latest`，测试版使用`dev`，版本标签使用`v*.*.*`。生产部署建议固定版本标签；想跟随稳定分支时再使用`latest`。
 
 ```bash
-docker compose pull
-docker compose up -d
+docker compose pull app
+docker compose up -d --no-deps app
 docker compose ps
 docker compose logs --tail=100 app
 ```
@@ -40,10 +42,10 @@ main 的普通发布会自动生成正式版本标签和 Release；只更新 Nod
 自定义 Compose 必须显式传入这两个环境变量，仅修改 `.env` 不够。配置变化需重建应用容器才生效。详见[反向代理与登录安全](./security#反向代理与登录安全)。
 :::
 
-- `data/`、`temp/`和内置AList的`alist/`确实挂载到宿主机。
+- 确认 `data/`、`temp/` 和内置 OpenList 的 `openlist_data` 数据卷仍在。
 - 阅读[版本与升级记录](../reference/releases)中的迁移说明。
 - `v2.7.3` 沿用 `v2.7.0` 至 `v2.7.2` 的 SQLite schema 12、配置及持久化挂载，无需清空数据或重新下载已有有效归档。下载、上传总限速默认均为 0（不限速），已有并发设置继续生效。归档排除与清理仍须由用户明确选择；回滚镜像不会撤销已执行的远端操作，升级前保留匹配的数据快照与原镜像摘要。
-- 涉及 AList / OpenList 版本变化时，先备份对应数据目录并阅读[AList / OpenList升级](../alist/upgrade)。
+- 涉及 OpenList / AList 版本变化时，先备份对应数据目录并阅读[OpenList / AList升级](../alist/upgrade)。
 - 大版本回滚前先导出旧镜像可读取的JSON快照。
 - `v2.7.0` 首次启动会将 SQLite schema 11 自动升级到 12，保存 UP 订阅与来源数据。升级前先在数据库旁的 `backups` 目录生成并验证快照与 SHA256 文件，默认文件名为 `data/backups/bfb-before-schema-12-v11-*.sqlite`；备份或迁移失败时停止启动，不会跳过失败继续调度。已运行 schema 12 开发版的用户无需重复该次迁移。
 - 回退 `v2.6.5` 或更早版本，必须先停止应用、保留当前数据，再恢复升级前的匹配数据备份。旧版不能直接打开 schema 12；JSON 状态 schema 13 与迁移包清单 schema 3 不变，也不代表旧版可以导入新数据库。回滚不会撤销已完成的远端文件操作，详见[迁移与回滚](./migration#回滚旧镜像)。
@@ -60,6 +62,6 @@ main 的普通发布会自动生成正式版本标签和 Release；只更新 Nod
 3. SQLite完整启动，持久任务和冷却恢复。
 4. 若涉及schema升级，确认迁移日志完成，在线内容按钮可打开，归档库全局、账号和收藏夹目录均可正常翻页，队列可恢复持久上传与远端确认。
 5. 队列没有同一BV的立即失败循环。
-6. AList / OpenList 上传与远端确认正常。
+6. OpenList / AList 上传与远端确认正常。
 
 拉取失败不会替换当前运行容器；看到旧容器仍在运行并不代表更新成功。

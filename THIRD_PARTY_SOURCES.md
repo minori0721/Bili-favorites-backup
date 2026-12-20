@@ -5,7 +5,7 @@
 ## BFB 与 biliAPI
 
 - BFB 源码：[项目仓库](https://github.com/minori0721/Bili-favorites-backup)。镜像的 `BFB_BUILD_REVISION` 和版本窗口显示对应提交；在仓库打开该提交后，可下载其源码，内含 Dockerfile、锁文件和构建脚本。构建方式见 README。个人数据和凭据不属于对应源码。
-- `@renmu/bili-api 2.14.0` 源码固定到标签 `2.14.0` 对应提交 [`c2dd2223e0d8df6774ebc6f025c33d7a0826b90d`](https://github.com/renmu123/biliAPI/tree/c2dd2223e0d8df6774ebc6f025c33d7a0826b90d)；[下载该提交源码](https://github.com/renmu123/biliAPI/archive/c2dd2223e0d8df6774ebc6f025c33d7a0826b90d.tar.gz)。原 TypeScript 源码、该库的构建命令及锁文件在此提交中；BFB 实际依赖版本及安全覆盖项见本项目锁文件。
+- `@renmu/bili-api 2.16.0` 源码固定到 npm 发布记录的 `gitHead` 对应提交 [`e3e97f84997e668a8e79e25fb3e03e78f493218f`](https://github.com/renmu123/biliAPI/tree/e3e97f84997e668a8e79e25fb3e03e78f493218f)；[下载该提交源码](https://github.com/renmu123/biliAPI/archive/e3e97f84997e668a8e79e25fb3e03e78f493218f.tar.gz)。原 TypeScript 源码、该库的构建命令及锁文件在此提交中；BFB 实际依赖版本及安全覆盖项见本项目锁文件。
 - npm 生产依赖及其原始声明保留在镜像 `/app/node_modules/`，具体版本由锁文件确定。许可副本和源码链接不能替代 GPL 对完整、匹配、可获取的对应源码要求；依赖更新时须重新核对。
 
 ## BBDown
@@ -25,7 +25,7 @@
 
 | 本仓库文件 | 上游来源或实际随包位置 |
 | --- | --- |
-| `LICENSE` | `@renmu/bili-api 2.14.0/LICENSE` 的 GNU GPLv3 正文；原文未改 |
+| `LICENSE` | `@renmu/bili-api 2.16.0/LICENSE` 的 GNU GPLv3 正文；原文未改 |
 | `BBDown-MIT.txt` | `minori0721/BBDown` 固定源码提交的 LICENSE，原作者 nilaoda |
 | `Artplayer-MIT.txt` | `zhw2590582/ArtPlayer` 的 LICENSE，Git blob `6777d120328d4b785bcf046706beecd4ba4364b6`；所用二进制另保留原版权头 |
 | `bv-MIT.txt` | `aaa1115910/bv` 的 LICENSE，Git blob `6229b60e153f0a94e44a41bfd368a412082a1a01` |

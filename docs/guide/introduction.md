@@ -1,10 +1,10 @@
 # 项目定位
 
-Bili-favorites-backup（BFB）是一个面向**云盘归档**的B站收藏夹持续备份系统。它负责发现收藏夹变化、调用BBDown下载、验证本地成品、通过 AList 或 OpenList WebDAV 上传，并再次确认远端文件可见。
+Bili-favorites-backup（BFB）是一个面向**云盘归档**的B站收藏夹持续备份系统。它负责发现收藏夹变化、调用BBDown下载、验证本地成品、通过 OpenList 或 AList WebDAV 上传，并再次确认远端文件可见。
 
 ## 适合你，如果
 
-- 你已经使用 AList 或 OpenList 管理阿里云盘、夸克、百度网盘、115等存储。
+- 你已经使用 OpenList 或 AList 管理阿里云盘、夸克、百度网盘、115等存储。
 - 你希望多个B站账号、多个收藏夹分别归档到指定目录。
 - 你希望Docker重启后继续下载、补传和远端确认，而不是重新开始。
 - 你在意下架、分P替换、充电权限和网盘延迟可见这些长期运行问题。
@@ -21,7 +21,7 @@ Bili-favorites-backup（BFB）是一个面向**云盘归档**的B站收藏夹持
 | --- | --- | --- |
 | `data/` | SQLite状态库、配置、账号、日志、封面 | 是 |
 | `temp/` | 下载会话、aria2断点、待上传成品、历史分P | 是 |
-| `alist/` | 内置AList的数据目录 | 使用内置AList时是 |
+| `openlist_data` | 内置 OpenList 的 Docker 数据卷 | 使用内置 OpenList 时是 |
 
 已有完整归档时优先保留旧版。下载中断恢复时，系统按B站当前可访问的分P补档；这次恢复中被替换或删除的已验证旧分P会进入远端`_history/<快照时间>/`。无法确认的数据继续保留。
 

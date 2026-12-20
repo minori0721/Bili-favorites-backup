@@ -10,21 +10,21 @@ Bili-favorites-backup 自有代码按 **GPL-3.0-only** 发行。完整条款见 
 
 | 组件 | 本次核对版本 | 许可证 | 来源 |
 | --- | --- | --- | --- |
-| @renmu/bili-api | 2.14.0 | GPLv3，包内附第 3 版全文 | [biliAPI](https://github.com/renmu123/biliAPI/tree/2.14.0)；[本项目随附 GPL 全文](LICENSE) |
+| @renmu/bili-api | 2.16.0 | GPLv3，包内附第 3 版全文 | [biliAPI](https://github.com/renmu123/biliAPI/tree/e3e97f84997e668a8e79e25fb3e03e78f493218f)；[本项目随附 GPL 全文](LICENSE) |
 | archiver | 8.0.0 | MIT | [node-archiver](https://github.com/archiverjs/node-archiver) |
 | artplayer | 5.4.0 | MIT | [ArtPlayer](https://github.com/zhw2590582/ArtPlayer)；[许可原文](licenses/Artplayer-MIT.txt)；所用脚本还保留其版本、Harvey Zhao 的版权头及 MIT 标记 |
 | better-sqlite3 | 12.11.1 | MIT | [better-sqlite3](https://github.com/WiseLibs/better-sqlite3)；内置 SQLite 的来源声明由该包保留 |
-| driver.js | 1.10.2 | MIT | [Driver.js](https://github.com/nilbuild/driver.js)；[许可原文](licenses/Driverjs-MIT.txt) |
-| express | 4.22.2 | MIT | [Express](https://github.com/expressjs/express) |
-| express-rate-limit | 8.5.2 | MIT | [express-rate-limit](https://github.com/express-rate-limit/express-rate-limit) |
+| driver.js | 1.14.0 | MIT | [Driver.js](https://github.com/nilbuild/driver.js)；[许可原文](licenses/Driverjs-MIT.txt) |
+| express | 4.22.3 | MIT | [Express](https://github.com/expressjs/express) |
+| express-rate-limit | 8.7.6 | MIT | [express-rate-limit](https://github.com/express-rate-limit/express-rate-limit) |
 | express-session | 1.19.0 | MIT | [express-session](https://github.com/expressjs/session) |
-| markdown-it | 15.0.3 | MIT | [markdown-it](https://github.com/markdown-it/markdown-it) |
+| markdown-it | 15.1.1 | MIT | [markdown-it](https://github.com/markdown-it/markdown-it) |
 | qrcode | 1.5.4 | MIT | [node-qrcode](https://github.com/soldair/node-qrcode) |
 | qrcode-terminal | 0.12.0 | Apache-2.0 | [qrcode-terminal](https://github.com/gtanner/qrcode-terminal)；[许可全文](licenses/Apache-2.0.txt) |
-| webdav | 5.10.0 | MIT | [webdav-client](https://github.com/perry-mitchell/webdav-client) |
+| webdav | 5.12.0 | MIT | [webdav-client](https://github.com/perry-mitchell/webdav-client) |
 | yauzl | 3.4.0 | MIT | [yauzl](https://github.com/thejoshwolfe/yauzl) |
 
-传递依赖仍各自适用原许可，其中 `@renmu/throttle 1.0.3` 的包内 LICENSE 明确为 Nathan Rajlich 的 MIT 许可；`@bufbuild/protobuf 2.12.0` 声明 Apache-2.0 AND BSD-3-Clause，源文件保留 Buf Technologies 与 Google 的声明，并在此补附 [Apache 全文](licenses/Apache-2.0.txt)及 [Google BSD 声明](licenses/Buf-Protobuf-BSD-3-Clause.txt)。`@nodable/entities 2.1.0` 的 [MIT 原文](licenses/nodable-entities-MIT.txt)亦随附。其他 MIT、ISC、BSD、PSF 等原始材料随各依赖目录保留。
+传递依赖仍各自适用原许可，其中 `@renmu/throttle 1.0.3` 的包内 LICENSE 明确为 Nathan Rajlich 的 MIT 许可；`@bufbuild/protobuf 2.12.0` 声明 Apache-2.0 AND BSD-3-Clause，源文件保留 Buf Technologies 与 Google 的声明，并在此补附 [Apache 全文](licenses/Apache-2.0.txt)及 [Google BSD 声明](licenses/Buf-Protobuf-BSD-3-Clause.txt)。`@nodable/entities 3.1.0` 的 [MIT 原文](licenses/nodable-entities-MIT.txt)亦随附。其他 MIT、ISC、BSD、PSF 等原始材料随各依赖目录保留。
 
 ## 镜像内的独立工具
 

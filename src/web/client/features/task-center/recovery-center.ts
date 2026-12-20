@@ -203,7 +203,7 @@ export function createRecoveryCenter({root: document, api, queueSnapshots, media
     }
 
     function recoveryIssueTargetMeta(issue: RecoveryIssue) {
-      return [issue?.upperName, issue?.bvid].filter(Boolean).join(' · ') || (issue?.kind === 'storage_backend' ? 'AList / OpenList' : '系统级任务');
+      return [issue?.upperName, issue?.bvid].filter(Boolean).join(' · ') || (issue?.kind === 'storage_backend' ? 'OpenList / AList' : '系统级任务');
     }
 
     function recoveryIssueMeta(issue: RecoveryIssue) {

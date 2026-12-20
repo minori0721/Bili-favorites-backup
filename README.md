@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/minori0721/Bili-favorites-backup?filter=v*&sort=semver&style=flat&logo=github&logoColor=white&label=Release&labelColor=47505A&color=2AA99B)](https://github.com/minori0721/Bili-favorites-backup/releases/latest) [![Docker linux/amd64](https://img.shields.io/badge/Docker-linux%2Famd64-2496ED?style=flat&logo=docker&logoColor=white&labelColor=47505A)](https://hub.docker.com/r/minori0721/bili-favorites-backup) [![Node.js 24](https://img.shields.io/badge/Node.js-24-5FA04E?style=flat&logo=nodedotjs&logoColor=white&labelColor=47505A)](https://nodejs.org/)
 
-将B站收藏持续备份到 AList / OpenList，让已经保存的视频、封面和收藏记录，在源视频失效后仍可查看。
+通过 OpenList 持续备份 B 站收藏（兼容 AList），让已经保存的视频、封面和收藏记录，在源视频失效后仍可查看。
 
 [快速部署](#快速部署) · [完整文档](https://minori0721.github.io/Bili-favorites-backup/) · [最新版本](https://github.com/minori0721/Bili-favorites-backup/releases/latest) · [更新记录](CHANGELOG.md)
 
@@ -47,34 +47,9 @@ Bili-favorites-backup（BFB）是一个自托管的收藏夹备份工具。它�
 
 仅运行 BFB 时，可从 **1 核 CPU、512 MB 内存**起步，下载、上传建议各设为 1 个并发；主进程空闲时约 **200 MB**。本地一般建议剩余 **10 GB**，按视频大小和待上传文件调整，详见[配置参考](https://minori0721.github.io/Bili-favorites-backup/guide/docker#配置参考)。
 
-### 已有 AList / OpenList
+### 一键部署 BFB 和 OpenList（推荐）
 
-只运行BFB，不会创建或修改你的存储服务：
-
-```yaml
-services:
-  app:
-    image: minori0721/bili-favorites-backup:latest
-    container_name: bili-favorites-backup
-    restart: unless-stopped
-    ports:
-      - "3000:3000"
-    environment:
-      ADMIN_USER: ${ADMIN_USER:-admin}
-      ADMIN_PASS: ${ADMIN_PASS:?请在.env中设置ADMIN_PASS}
-      SESSION_SECRET: ${SESSION_SECRET:?请在.env中设置SESSION_SECRET}
-      ALLOW_COOKIE_EXPORT: "false"
-      TRUST_PROXY: ${TRUST_PROXY:-false}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
-    volumes:
-      - ./data:/app/data
-      - ./temp:/app/temp
-```
-
-<details>
-<summary>还没有存储服务：同时部署BFB与AList</summary>
-
-使用下面这份完整Compose，替代上面的示例。AList固定版本沿用项目内置方案，网盘需要在AList中另行添加。
+已有 AList 的用户请保留原 Compose 和 `./alist`，只更新 `app` 服务。新模板不会迁移旧挂载，请勿把 AList 数据目录直接挂给 OpenList。
 
 ```yaml
 services:
@@ -94,26 +69,61 @@ services:
     volumes:
       - ./data:/app/data
       - ./temp:/app/temp
-      - ./alist:/app/alist:ro
     depends_on:
-      - alist
+      - openlist
 
-  alist:
-    image: xhofe/alist:v3.61.0
-    container_name: bili-favorites-backup-alist
+  openlist-init:
+    image: openlistteam/openlist:v4.2.10
+    network_mode: none
+    user: "0:0"
+    command: ["chown", "1001:1001", "/opt/openlist/data"]
+    volumes: &openlist-volumes
+      - type: volume
+        source: openlist_data
+        target: /opt/openlist/data
+        volume:
+          nocopy: true
+
+  openlist:
+    image: openlistteam/openlist:v4.2.10
     restart: unless-stopped
+    depends_on:
+      openlist-init:
+        condition: service_completed_successfully
     ports:
       - "5244:5244"
     environment:
-      PUID: "0"
-      PGID: "0"
-      UMASK: "022"
-      ALIST_ADMIN_PASSWORD: ${ALIST_ADMIN_PASSWORD:?请在.env中设置ALIST_ADMIN_PASSWORD}
-    volumes:
-      - ./alist:/opt/alist/data
+      OPENLIST_ADMIN_PASSWORD: ${OPENLIST_ADMIN_PASSWORD:?请在.env中设置OPENLIST_ADMIN_PASSWORD}
+    volumes: *openlist-volumes
+
+volumes:
+  openlist_data:
 ```
 
-同时在下方 `.env` 中增加 `ALIST_ADMIN_PASSWORD`，设置另一个强密码。AList管理页面为 `http://服务器地址:5244`。
+<details>
+<summary>已有 OpenList 或 AList，单独部署 BFB</summary>
+
+使用下面的配置替代上面的完整模板，无需设置 `OPENLIST_ADMIN_PASSWORD`。
+
+```yaml
+services:
+  app:
+    image: minori0721/bili-favorites-backup:latest
+    container_name: bili-favorites-backup
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASS: ${ADMIN_PASS:?请在.env中设置ADMIN_PASS}
+      SESSION_SECRET: ${SESSION_SECRET:?请在.env中设置SESSION_SECRET}
+      ALLOW_COOKIE_EXPORT: "false"
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    volumes:
+      - ./data:/app/data
+      - ./temp:/app/temp
+```
 
 </details>
 
@@ -124,6 +134,7 @@ services:
 ```dotenv
 ADMIN_PASS=请替换为独立强密码
 SESSION_SECRET=请替换为足够长的随机字符串
+OPENLIST_ADMIN_PASSWORD=请替换为独立的OpenList强密码
 ```
 
 ```bash
@@ -138,12 +149,14 @@ docker compose logs --tail=100 app
 
 ### 第一次归档
 
+在 `http://服务器地址:5244` 用 `admin` 和 `OPENLIST_ADMIN_PASSWORD` 登录 OpenList，添加网盘。为 BFB 创建专用账号，授予目标目录的 WebDAV 读取、管理、创建目录和上传权限。 已有存储服务可直接使用现有账号。
+
 1. 在设置中填写BFB容器可访问的存储地址、WebDAV账号和归档目录。
 2. 运行“只读检查存储连接”确认目录可读，然后登录B站账号。
 3. 先手动归档一个小视频，验证下载、上传和远端确认流程，再选择需要自动同步的收藏夹。
 4. 在任务中心看进度，在归档库查看已经完成的内容。
 
-内置AList的通信地址为 `http://alist:5244`。外接服务请使用容器实际可达地址：`127.0.0.1` 指向BFB容器自身，`openlist` 这样的服务名仅在共享Docker网络中可解析。BFB自动处理 `/dav`，不要填成 `/dav/dav`；播放器的网页访问地址可单独设置。
+内置 OpenList 的通信地址请填写 `http://openlist:5244`，旧版 BFB 如预填了其他地址请手动改为此值。外接服务请使用容器实际可达地址：`127.0.0.1` 指向BFB容器自身，`openlist` 这样的服务名仅在共享Docker网络中可解析。BFB自动处理 `/dav`，不要填成 `/dav/dav`；播放器的网页访问地址可单独设置。
 
 详细步骤：[Docker部署](https://minori0721.github.io/Bili-favorites-backup/guide/docker) · [接入OpenList](https://minori0721.github.io/Bili-favorites-backup/alist/openlist) · [存储与权限](https://minori0721.github.io/Bili-favorites-backup/alist/storage)
 
@@ -155,7 +168,8 @@ docker compose logs --tail=100 app
 | --- | --- |
 | `./data` | 数据库、账号与配置、归档证明、永久归档封面 |
 | `./temp` | 下载断点、下载清单及尚未确认远端成功的本地成品 |
-| `./alist` | 仅内置方案需要，保存AList配置与挂载信息 |
+| `openlist_data` | 内置 OpenList 的 Docker 数据卷，保存配置与挂载信息 |
+| `./alist` | 旧版内置 AList 的数据目录 |
 
 - 有效本地成品在远端尚未可靠确认时受到保护，不因缓存压力或任务失败自动释放。“停止本次尝试”不等于删除文件。
 - 移除账号默认只移除登录，已有归档、封面和收藏历史保留；远端清理需单独确认。
@@ -190,7 +204,7 @@ docker compose logs --tail=100 app
 
 需要使用支持 HEVC 的浏览器或播放器。切换代理只改变传输路径；如 B站仍提供其他编码，也可在待处理中换编码重试。BFB不提供转码。
 
-**AList / OpenList之外的WebDAV能用吗？**
+**OpenList / AList之外的WebDAV能用吗？**
 
 BFB通过标准 WebDAV 接入存储服务。普通归档需要目录读取、创建目录、上传、删除和准确文件大小；播放需要 Range，路径迁移需要 COPY。接入后先用一个小视频确认上传、播放和清理正常。[兼容范围](https://minori0721.github.io/Bili-favorites-backup/reference/compatibility)
 
@@ -234,8 +248,8 @@ BFB 自有代码按 [GNU GPLv3（仅第 3 版）](LICENSE)发行，允许使用�
 ## 鸣谢
 
 - [BBDown](https://github.com/nilaoda/BBDown) · [BFB维护的fork](https://github.com/minori0721/BBDown)
-- [AList](https://alist.nn.ci/)
 - [OpenList](https://github.com/OpenListTeam/OpenList) · [官方文档](https://doc.oplist.org/)
+- [AList](https://alist.nn.ci/)
 - [Artplayer](https://artplayer.org/)
 - [biliAPI](https://github.com/renmu123/biliAPI)
 - [FFmpeg](https://ffmpeg.org/)

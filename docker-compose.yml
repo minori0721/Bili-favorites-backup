@@ -15,20 +15,32 @@ services:
     volumes:
       - ./data:/app/data
       - ./temp:/app/temp
-      - ./alist:/app/alist:ro
     depends_on:
-      - alist
+      - openlist
 
-  alist:
-    image: xhofe/alist:v3.61.0
-    container_name: bili-favorites-backup-alist
+  openlist-init:
+    image: openlistteam/openlist:v4.2.10
+    network_mode: none
+    user: "0:0"
+    command: ["chown", "1001:1001", "/opt/openlist/data"]
+    volumes: &openlist-volumes
+      - type: volume
+        source: openlist_data
+        target: /opt/openlist/data
+        volume:
+          nocopy: true
+
+  openlist:
+    image: openlistteam/openlist:v4.2.10
     restart: unless-stopped
-    volumes:
-      - ./alist:/opt/alist/data
+    depends_on:
+      openlist-init:
+        condition: service_completed_successfully
     ports:
       - "5244:5244"
     environment:
-      - PUID=0
-      - PGID=0
-      - UMASK=022
-      - ALIST_ADMIN_PASSWORD=${ALIST_ADMIN_PASSWORD:-please-change-alist-pass}
+      OPENLIST_ADMIN_PASSWORD: ${OPENLIST_ADMIN_PASSWORD:?请在.env中设置OPENLIST_ADMIN_PASSWORD}
+    volumes: *openlist-volumes
+
+volumes:
+  openlist_data:

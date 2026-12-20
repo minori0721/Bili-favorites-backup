@@ -2,7 +2,7 @@
 
 BFB 默认通过 WebDAV 接入 OpenList。开发版还可以用 OpenList 原生 API 同步上传文件。两种方式都需要 WebDAV 来检查目录和核验远端文件。
 
-使用已有 OpenList 时，只需部署 BFB 的 `app` 服务。内置 Compose 提供的是 AList，OpenList 的容器、数据目录和网盘挂载由你单独维护。
+新安装可[一键部署 OpenList](./built-in)。已有 OpenList 时，只需[部署 BFB](./existing)，原有容器、数据目录和挂载保持不变。
 
 ## Docker 网络地址
 
@@ -72,8 +72,6 @@ BFB 保存的是远端文件证明，不会扫描 OpenList 全部存储。保存
 5. 只删除这个临时测试文件，再开始正式同步。
 
 ## 路径迁移边界
-
-归档路径迁移会在真正复制前用随机临时文件探测 COPY 和 MOVE。COPY 不可用时，迁移会在开始前返回冲突，不会复制一半后才失败；MOVE 的探测结果独立记录，不会用 COPY 的结果猜测 MOVE。
 
 路径迁移需要当前挂载支持服务器端 COPY；不支持时保留现有归档路径，按下一段说明处理手工迁移。
 

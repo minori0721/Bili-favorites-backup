@@ -105,7 +105,7 @@ test("settings folds preserve unified save and reveal invalid hidden controls", 
   await (await revealControl(page,page.locator('#saveConfigBtn'))).click();
   await expect.poll(() => writes).toBe(1);
   expect(readField(saved, 'concurrentDownloads')).toBe(2);
-  expect(readField(saved, 'alistUrl')).toBe('http://alist:5244');
+  expect(readField(saved, 'alistUrl')).toBe('http://openlist:5244');
   expect(readField(saved, 'bbdownEncodingPriority')).toHaveLength(3);
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
 });

@@ -10,7 +10,7 @@ export default defineConfig({
   lang: "zh-CN",
   title: "Bili-favorites-backup",
   titleTemplate: ":title | BFB 文档",
-  description: "把B站收藏夹持续归档到AList或OpenList云盘，并确认远端文件真的存在。",
+  description: "把B站收藏夹持续归档到OpenList或AList云盘，并确认远端文件真的存在。",
   base: siteBase,
   cleanUrls: true,
   lastUpdated: true,
@@ -23,7 +23,7 @@ export default defineConfig({
     ["meta", { name: "theme-color", content: "#3451b2" }],
     ["meta", { property: "og:type", content: "website" }],
     ["meta", { property: "og:title", content: "Bili-favorites-backup 文档" }],
-    ["meta", { property: "og:description", content: "面向AList或OpenList云盘的B站收藏夹持续备份系统" }],
+    ["meta", { property: "og:description", content: "面向OpenList或AList云盘的B站收藏夹持续备份系统" }],
   ],
   vite: {
     plugins: [
@@ -49,7 +49,7 @@ export default defineConfig({
     nav: [
       { text: "首页", link: "/" },
       { text: "快速开始", link: "/guide/introduction" },
-      { text: "连接 AList / OpenList", link: "/alist/overview" },
+      { text: "连接 OpenList / AList", link: "/alist/overview" },
       { text: "功能演示", link: "/features/workflow" },
       { text: "日常维护", link: "/operations/update" },
       { text: "问题排查", link: "/troubleshooting/docker-hub" },
@@ -68,14 +68,14 @@ export default defineConfig({
           ],
         },
         {
-          text: "02 连接 AList / OpenList",
+          text: "02 连接 OpenList / AList",
           items: [
             { text: "选择接入方式", link: "/alist/overview" },
-            { text: "使用内置 AList", link: "/alist/built-in" },
-            { text: "接入已有 AList", link: "/alist/existing" },
-            { text: "接入 OpenList", link: "/alist/openlist" },
+            { text: "使用内置 OpenList", link: "/alist/built-in" },
+            { text: "接入已有存储", link: "/alist/existing" },
+            { text: "OpenList 上传与权限", link: "/alist/openlist" },
             { text: "添加网盘与 WebDAV 路径", link: "/alist/storage" },
-            { text: "升级与备份 AList", link: "/alist/upgrade" },
+            { text: "升级与备份存储服务", link: "/alist/upgrade" },
           ],
         },
         {
@@ -110,7 +110,7 @@ export default defineConfig({
           items: [
             { text: "Docker Hub 拉取超时", link: "/troubleshooting/docker-hub" },
             { text: "B站风控与账号失效", link: "/troubleshooting/bilibili" },
-            { text: "AList 405", link: "/troubleshooting/alist-405" },
+            { text: "WebDAV 405", link: "/troubleshooting/alist-405" },
             { text: "远端延迟可见", link: "/troubleshooting/visibility-delay" },
             { text: "缓存已满", link: "/troubleshooting/cache-limit" },
             { text: "容器重启恢复", link: "/troubleshooting/restart" },

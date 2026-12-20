@@ -172,11 +172,13 @@ test('the workflow CLI uses the locked version and writes cache decisions and bi
 test('production wiring restores an exact archive before npm and saves only confirmed prebuilt success', async () => {
   const workflow = (await fs.readFile(new URL('../.github/workflows/docker-publish.yml', import.meta.url), 'utf8')).replaceAll('\r\n', '\n');
   const job = workflow.split('\n  test:\n')[1].split('\n  image:\n')[0];
-  assert.ok(job.indexOf('actions/cache/restore@v5') < job.indexOf('npm ci --foreground-scripts'));
+  const restore = job.indexOf('actions/cache/restore@v6');
+  const save = job.indexOf('actions/cache/save@v6');
+  assert.ok(restore >= 0 && restore < job.indexOf('npm ci --foreground-scripts'));
   assert.match(job, /path: \$\{\{ steps.sqlite-plan.outputs.archive \}\}/);
   assert.match(job, /key: \$\{\{ steps.sqlite-plan.outputs.key \}\}/);
   assert.doesNotMatch(job, /restore-keys:|--ignore-scripts/);
-  assert.ok(job.indexOf('actions/cache/restore@v5') < job.indexOf('run: node scripts/ci-sqlite-cache.mjs prepare'));
+  assert.ok(restore < job.indexOf('run: node scripts/ci-sqlite-cache.mjs prepare'));
   assert.ok(job.indexOf('run: node scripts/ci-sqlite-cache.mjs prepare') < job.indexOf('npm ci --foreground-scripts'));
   const preparation = job.split('      - name: Prepare uncached SQLite prebuilt through the official API\n')[1].split('\n      - name: ')[0];
   assert.match(preparation, /GH_TOKEN: \$\{\{ github.token \}\}/);
@@ -185,7 +187,7 @@ test('production wiring restores an exact archive before npm and saves only conf
   assert.match(job, /if: steps.sqlite-cache.outputs.cache-hit != 'true' && steps.sqlite-install.outputs.save == 'true'/);
   assert.match(job, /NPM_INSTALL_OUTCOME: \$\{\{ steps.npm-install.outcome \}\}/);
   assert.match(job, /2>&1 \| tee "\$RUNNER_TEMP\/bfb-npm-install.log"/);
-  assert.ok(job.indexOf('actions/cache/save@v5') < job.indexOf('npm audit'));
+  assert.ok(save >= 0 && save < job.indexOf('npm audit'));
 });
 
 test('the actual Bash install step preserves npm failure through the log pipeline', {
