@@ -205,6 +205,8 @@ export function createModalManager(document:Document, beforeClose:(modal:HTMLEle
       modalAnimationState.set(modal, closingState);
       modal.classList.add('is-closing');
       modal.style.zIndex = closingZIndex;
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && modal.contains(focused)) focused.blur();
       modal.setAttribute('aria-hidden', 'true');
       modal.inert = true;
       syncModalStack();
@@ -249,6 +251,10 @@ export function createModalManager(document:Document, beforeClose:(modal:HTMLEle
       modal.classList.add('active');
       modal.setAttribute('role', 'dialog');
       if (!modal.hasAttribute('tabindex')) modal.tabIndex = -1;
+      // Move focus out of the previous dialog before hiding it from assistive technology.
+      modal.inert = false;
+      modal.removeAttribute('aria-hidden');
+      modal.focus({preventScroll:true});
       syncModalStack();
       focusModalControlWhenReady(modal, null);
       return true;

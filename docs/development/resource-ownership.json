@@ -195,13 +195,23 @@
       "rebind": "the persisted cooldown is restored after adapter rebind"
     },
     {
+      "module": "scheduler/favorite-membership.ts",
+      "ownerSymbol": "createFavoriteMembership",
+      "resourceSymbols": ["seen", "hidden", "chunks", "total", "started"],
+      "stop": "The scan releases its local evidence on completion, cancellation or error.",
+      "lateCallback": "The scan checks account identity and generation before applying any response.",
+      "rebind": "Each scan starts with independent evidence and retains no state across storage changes."
+    },
+    {
       "module": "scheduler/favorite-scan.ts",
       "ownerSymbol": "createFavoriteScan",
       "resourceSymbols": [
         "epoch",
+        "scans",
+        "pending",
         "selfVisibleProbeCache"
       ],
-      "stop": "the workflow stop or dispose path rejects new work and drains, cancels or retains durable evidence for owned resources",
+      "stop": "The next scan consumes or discards each pending proof. Reset unsubscribes observers and drops all in-memory evidence.",
       "lateCallback": "generation, lease identity and stopped state reject callbacks that no longer belong to the active runtime",
       "rebind": "storage-backed owners reset only while scheduling admission is closed and after active work has drained"
     },
@@ -356,6 +366,7 @@
       "ownerSymbol": "createRemoteVerificationIO",
       "resourceSymbols": [
         "listings",
+        "pending",
         "pathReservations",
         "nextAllowedAt",
         "generation"
@@ -612,17 +623,29 @@
       "rebind": "each new player receives its own adapter; no player state or document listener is shared"
     },
     {
+      "module": "web/client/features/playback/session.ts",
+      "ownerSymbol": "createSessionTimers",
+      "resourceSymbols": ["timers", "frames"],
+      "stop": "cancelScheduled clears timeouts and animation frames on session destruction",
+      "lateCallback": "cancellation removes pending work from both browser queues",
+      "rebind": "each controller creates its own timer sets"
+    },
+    {
+      "module": "web/client/features/playback/feedback.ts",
+      "ownerSymbol": "createConnectionFeedback",
+      "resourceSymbols": ["connectionFeedback", "connectionTimer"],
+      "stop": "stopConnectionFeedback cancels the current tick",
+      "lateCallback": "the session token fences obsolete feedback ticks",
+      "rebind": "a new playback attempt resets the phase and timer"
+    },
+    {
       "module": "web/client/features/playback/controller.ts",
       "ownerSymbol": "createPlayback",
       "resourceSymbols": [
         "artplayerLoader",
         "nextPreparation",
-        "connectionFeedback",
-        "connectionTimer",
         "playbackState",
-        "events",
-        "timers",
-        "frames"
+        "events"
       ],
       "stop": "destroyPlaybackSession aborts events, next-link preparation and connection feedback, and clears timers and animation frames",
       "lateCallback": "session identity rejects callbacks from a released player",

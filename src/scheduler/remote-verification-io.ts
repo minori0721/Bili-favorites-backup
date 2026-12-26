@@ -5,10 +5,11 @@ export function createRemoteVerificationIO(dependencies: {
   sleep(milliseconds:number):Promise<void>;
 }) {
   const listings = new Map<string,{expiresAt:number;names:string[]}>();
+  const pending = new Map<string, Promise<string[]>>();
   const pathReservations = new Map<string,number>();
   let nextAllowedAt = 0;
   let generation = 0;
-  function clearListings() { generation++; listings.clear(); }
+  function clearListings() { generation++; listings.clear(); pending.clear(); }
   return {
     clearListings,
     clearPathReservations() { pathReservations.clear(); },
@@ -17,10 +18,22 @@ export function createRemoteVerificationIO(dependencies: {
       const now = dependencies.now();
       const cached = listings.get(path);
       if (cached && cached.expiresAt > now) return cached.names;
+      const existing = pending.get(path);
+      if (existing) return existing;
       const current = generation;
-      const names = await dependencies.list(path);
-      if (generation === current) listings.set(path,{expiresAt:now+30_000,names});
-      return names;
+      const request = dependencies.list(path);
+      pending.set(path, request);
+      try {
+        const names = await request;
+        if (generation === current) {
+          listings.delete(path);
+          if (listings.size >= 256) listings.delete(listings.keys().next().value!);
+          listings.set(path,{expiresAt:now+30_000,names});
+        }
+        return names;
+      } finally {
+        if (pending.get(path) === request) pending.delete(path);
+      }
     },
     async waitForSlot(rateLimitPerSecond:number,path:string) {
       const interval = Math.max(50,Math.floor(1000/rateLimitPerSecond));

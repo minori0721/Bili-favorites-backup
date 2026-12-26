@@ -1,3 +1,4 @@
+import { sameJobSnapshot } from './core/job-snapshot.js';
 import type {
   BBDownEncoding,
   ConfigStore
@@ -51,7 +52,7 @@ type LegacyDeps = Parameters<typeof createLegacyDownloadRecovery>[0];
 type IssueDeps = Parameters<typeof createRecoveryIssueProjection>[0];
 interface RecoveryWorkflowDependencies {
   stateManager: ProofDeps['stateManager'] & FinalizationDeps['stateManager'] & ConflictDeps['state'] & LegacyDeps['stateManager'] & IssueDeps['state'] & Pick<StateManager, 'runBatch' | 'markRelationRetryPending'>;
-  jobStore: Pick<JobRepository, 'findById' | 'complete' | 'updatePayload' | 'listManualRecovery' | 'listFailed' | 'listObsoleteArchiveRecoveryCandidates' | 'removeObsoleteArchiveRecoveryCandidate' | 'findByDedupeKey' | 'startEncodingRetry' | 'abandonRecovery' | 'list' | 'enqueue' | 'listLegacyDownloadRecovery' | 'findLegacyDownloadRecovery' | 'wakeManualJob' | 'wakeQuotaUpload' | 'delayQuotaUpload' | 'listQuotaUploads' | 'restartFailedQualityAsDownload'>;
+  jobStore: Pick<JobRepository, 'findById' | 'complete' | 'updatePayload' | 'listManualRecovery' | 'listFailed' | 'listObsoleteArchiveRecoveryCandidates' | 'removeObsoleteArchiveRecoveryCandidate' | 'findByDedupeKey' | 'startEncodingRetry' | 'abandonRecovery' | 'list' | 'enqueue' | 'legacyDownloadBlockers' | 'listLegacyDownloadRecovery' | 'findLegacyDownloadRecovery' | 'wakeManualJob' | 'wakeQuotaUpload' | 'delayQuotaUpload' | 'listQuotaUploads' | 'restartFailedQualityAsDownload'>;
   transferSessions: ProofDeps['transferSessions'] & FinalizationDeps['transferSessions'] & Pick<TransferSessionRepository, 'get' | 'listFiles' | 'supersede' | 'ensurePrepared' | 'ensureFile'>;
   database(): ReturnType<LegacyDeps['database']> & ReturnType<Parameters<typeof createLegacyRecoveryProjection>[0]['database']>;
   atomic<T>(work: () => T): T;
@@ -205,8 +206,7 @@ export function createRecoveryWorkflow(deps: RecoveryWorkflowDependencies) {
       downloadReadiness: recoveryFinalization.downloadReadiness,
       resumeUpload: job => {
         const current = deps.jobStore.findById(job.id);
-        if (!deps.canRun() || !current || current.status !== job.status || current.attempts !== job.attempts
-          || current.leaseOwner !== job.leaseOwner || JSON.stringify(current.payload) !== JSON.stringify(job.payload)) return false;
+        if (!deps.canRun() || !current || !sameJobSnapshot(current, job)) return false;
         if (!job.payload.historyOnly) {
           const relation = job.userId && job.mediaId !== undefined && job.bvid
             ? deps.stateManager.getRelationStatus(job.userId, job.mediaId, job.bvid) : null;

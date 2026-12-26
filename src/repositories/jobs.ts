@@ -116,7 +116,14 @@ export interface JobRepository {
   /** Counts jobs that can still appear in the recovery summary. */
   countRecoverable(kinds: PersistentJobKind[], excludeIds?:readonly string[]): number;
   listForBoard(kinds: PersistentJobKind[], limit?: number, statuses?: PersistentJobRecord["status"][], excludeIds?: readonly string[]): PersistentJobRecord[];
+  listSourceDownloads(userId: string, bvid?: string): PersistentJobRecord[];
+  listForSource(kinds: PersistentJobKind[], scope: {userId?: string; mediaId?: number; bvid?: string}): PersistentJobRecord[];
+  sourceTransferRunning(kinds: PersistentJobKind[], userId: string, mediaId: number, bvid?: string): boolean;
+  listProbesForAccount(userId: string): PersistentJobRecord[];
+  listWakeableProbes(): PersistentJobRecord[];
+  findByDedupeKeys(keys: string[]): Map<string, PersistentJobRecord>;
   list(kinds: PersistentJobKind[], limit?: number): PersistentJobRecord[];
+  legacyDownloadBlockers(): Set<string>;
   listLegacyDownloadRecovery(limit?: number): PersistentJobRecord[];
   findLegacyDownloadRecovery(issueKey: string): PersistentJobRecord | null;
   listBvids(kinds: PersistentJobKind[], limit?: number): string[];

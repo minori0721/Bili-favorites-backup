@@ -413,6 +413,7 @@ export function decodeFavoriteRelation(value: unknown, context = 'favorite relat
     favoriteUnavailable: optionalBooleanValue(source, 'favoriteUnavailable', context),
     selfVisible: optionalBooleanValue(source, 'selfVisible', context),
     accountDetachedAt: optionalString(source, 'accountDetachedAt', context),
+    activeBeforeDetach: optionalBooleanValue(source, 'activeBeforeDetach', context),
   };
 }
 

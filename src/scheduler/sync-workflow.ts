@@ -51,7 +51,7 @@ export function createSyncWorkflow(dependencies: SyncWorkflowDependencies) {
             });
             if (forceFullFavoriteScan) {
               await dependencies.scan.all(user, folder.mediaId, folder.title);
-            } else {
+            } else if (manual || !await dependencies.scan.automatic?.(user, folder.mediaId, folder.title)) {
               const hotLastPage = await dependencies.scan.hot(user, folder.mediaId, folder.title, manual);
               if (hotLastPage !== null) {
                 phase = 'history';

@@ -5,6 +5,9 @@ import {
   BiliResponseFormatError,
   decodeBiliEnvelope,
   decodeFavoriteItemsPage,
+  decodeFavoriteIdsPage,
+  requireUploaderOnly,
+  BiliRiskOrLoginError,
   decodeOnlineContentPage,
   normalizeFavoriteFolderListResponse,
 } from "../src/bili.js";
@@ -117,4 +120,20 @@ test('online decoders validate consumed nested objects without rejecting unrelat
     list: [{aid: 7, title: 'Later', owner: 'invalid consumed metadata'}],
     count: 1,
   }, 'watch_later', 1, 20), /owner/);
+});
+
+test('favorite ID evidence must be a video list and empty continuations require reconciliation', () => {
+  requireUploaderOnly({ data: { code: 62012 } });
+  assert.throws(() => requireUploaderOnly({ data: { code: -412 } }), BiliRiskOrLoginError);
+  for (const code of [0, -404, 62004, '62012', undefined]) {
+    assert.throws(() => requireUploaderOnly({ data: { code, data: {} } }));
+  }
+  const video = { type: 2, bvid: 'BV1234567890' };
+  assert.deepEqual(decodeFavoriteIdsPage([video]), [video.bvid]);
+  for (const value of [null, {}, [null], [{...video, type: 12}], [{...video, bv_id: 'wrong'}], [{...video, bvid: 'bad'}]]) {
+    assert.throws(() => decodeFavoriteIdsPage(value), BiliResponseFormatError);
+  }
+  const page = { medias: [], info: {media_count: 21}, has_more: true };
+  assert.throws(() => decodeFavoriteItemsPage(page, 1, 20), BiliResponseFormatError);
+  assert.equal(decodeFavoriteItemsPage(page, 1, 20, true).hasMore, true);
 });

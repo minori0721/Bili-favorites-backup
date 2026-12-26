@@ -1,3 +1,4 @@
+import { transferConcurrency } from './transfer/queues.js';
 import {
   applyBBDownEncodingPreference,
   type AppConfig,
@@ -30,9 +31,7 @@ export function createRuntimeConfigController(deps: RuntimeConfigDependencies) {
   function updateInterval() {
     if (deps.isShuttingDown()) return;
     const config = deps.config();
-    const downloadConcurrency = config.concurrentDownloads || 1;
-    const uploadConcurrency = config.concurrentUploads || 2;
-    const verificationConcurrency = Math.max(1, Math.min(10, config.remoteVerifyConcurrency || 3));
+    const {download: downloadConcurrency, upload: uploadConcurrency, verification: verificationConcurrency} = transferConcurrency(config);
     deps.downloadQueue.setConcurrency(downloadConcurrency);
     deps.uploadQueue.setConcurrency(uploadConcurrency);
     deps.verificationQueue.setConcurrency(verificationConcurrency);

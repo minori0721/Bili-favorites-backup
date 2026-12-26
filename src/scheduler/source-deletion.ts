@@ -11,7 +11,7 @@ import { retirementTargets, record, archiveTaskReferencesUser } from './retireme
 import { readTaskFailure } from './task-failure.js';
 type Queue = Pick<TaskQueue, 'getTasks' | 'removePendingTasks' | 'poke'>;
 interface Dependencies {
-  jobStore: Pick<JobRepository, 'list' | 'updatePayload' | 'complete' | 'reassignDownloadJob' | 'wakeByBvid'>;
+  jobStore: Pick<JobRepository, 'listSourceDownloads' | 'listForSource' | 'sourceTransferRunning' | 'listProbesForAccount' | 'updatePayload' | 'complete' | 'reassignDownloadJob' | 'wakeByBvid'>;
   userStore: Pick<UserStore, 'getById' | 'list'>;
   stateManager: Pick<StateManager, 'getCompletedLocalDownload' | 'detachUserRelations' | 'markDownloaded' | 'reload' | 'listRelationsForUser' | 'runAtomic'>;
   downloadQueue: Queue; uploadQueue: Queue; verificationQueue: Queue;
@@ -81,7 +81,7 @@ export function createSourceDeletion(deps: Dependencies) {
     removedQueuedTasks += deps.uploadQueue.removePendingTasks((task) => matchesVideo(task.bvid) && matches(task)).length;
     removedQueuedTasks += deps.verificationQueue.removePendingTasks((task) => matchesVideo(task.bvid) && matches(task)).length;
 
-    const downloadJobs = deps.jobStore.list(["download", "quality_download"], 100_000);
+    const downloadJobs = deps.jobStore.listSourceDownloads(userId, bvid);
     for (const job of downloadJobs) {
       if (!job.bvid || !matchesVideo(job.bvid)) continue;
       const payload = { ...job.payload };
@@ -157,7 +157,7 @@ export function createSourceDeletion(deps: Dependencies) {
     const transferKinds: PersistentJobKind[] = [
       "upload", "verify_upload", "history_upload", "quality_upload", "quality_replace", "quality_cleanup",
     ];
-    for (const job of deps.jobStore.list(transferKinds, 100_000)) {
+    for (const job of deps.jobStore.listForSource(transferKinds, {userId, mediaId, bvid})) {
       if (!matchesVideo(job.bvid)
         || String(job.userId || "") !== userId
         || Number(job.mediaId || 0) !== mediaId) continue;
@@ -176,11 +176,7 @@ export function createSourceDeletion(deps: Dependencies) {
           && matchesVideo(task.bvid)
           && (matches(task) || (Array.isArray(task.targets)
             && task.targets.some((target: unknown) => matches(target))))));
-      const runningJob = deps.jobStore.list(transferKinds, 100_000).some((job) =>
-        matchesVideo(job.bvid)
-        && String(job.userId || "") === userId
-        && Number(job.mediaId || 0) === mediaId
-        && ["leased", "running"].includes(String(job.status)));
+      const runningJob = deps.jobStore.sourceTransferRunning(transferKinds, userId, mediaId, bvid);
       if (!runningQueueTask && !runningJob) return { removedQueuedTasks };
       if (deps.deadlineNow() >= deadline) {
         throw Object.assign(new Error("该归档来源仍有正在执行的传输任务，请稍后重试"), { statusCode: 409 });
@@ -232,7 +228,7 @@ export function createSourceDeletion(deps: Dependencies) {
       let removedQueuedTasks = 0;
       const result = deps.stateManager.runAtomic(() => {
         const relationBvids = new Set(deps.stateManager.listRelationsForUser(userId).map((relation) => relation.bvid));
-        const downloadJobs = deps.jobStore.list(["download", "quality_download"], 100_000);
+        const downloadJobs = deps.jobStore.listSourceDownloads(userId);
         let reassignedJobs = 0;
         let canceledJobs = 0;
         let directUploadTargets = 0;
@@ -329,10 +325,10 @@ export function createSourceDeletion(deps: Dependencies) {
         const targetKinds: PersistentJobKind[] = [
           "upload", "verify_upload", "history_upload", "quality_upload", "quality_replace", "quality_cleanup",
         ];
-        for (const job of deps.jobStore.list(targetKinds, 100_000)) {
+        for (const job of deps.jobStore.listForSource(targetKinds, { userId })) {
           if (String(job.userId || "") === userId && deps.jobStore.complete(job.id)) canceledJobs += 1;
         }
-        for (const job of deps.jobStore.list(["access_probe"], 100_000)) {
+        for (const job of deps.jobStore.listProbesForAccount(userId)) {
           if (String(job.payload?.preferredUserId || "") !== userId) continue;
           deps.jobStore.updatePayload(job.id, { ...job.payload, preferredUserId: "" });
           deps.jobStore.wakeByBvid(String(job.bvid || ""), ["access_probe"], deps.now());

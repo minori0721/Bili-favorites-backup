@@ -7,7 +7,7 @@ import type { UploadTarget } from '../tasks.js';
 import type { cancelActiveDownloadsForAccount } from '../downloader.js';
 import { retirementTargets } from './retirement-targets.js';
 interface Dependencies {
-  jobStore: Pick<JobRepository, 'listUserDependentJobs' | 'findByDedupeKey' | 'updatePayload' | 'complete' | 'reassignDownloadJob' | 'pauseDetachedUserJob' | 'list' | 'wakeByBvid' | 'resumeDetachedUserJobs'>;
+  jobStore: Pick<JobRepository, 'listUserDependentJobs' | 'findByDedupeKey' | 'updatePayload' | 'complete' | 'reassignDownloadJob' | 'pauseDetachedUserJob' | 'listProbesForAccount' | 'wakeByBvid' | 'resumeDetachedUserJobs'>;
   stateManager: Pick<StateManager, 'getCompletedLocalDownload' | 'detachUserRelations' | 'reattachUserRelations'>;
   userStore: Pick<UserStore, 'getById' | 'list'>;
   downloadQueue: Pick<TaskQueue, 'getTasks' | 'removePendingTasks'>;
@@ -103,7 +103,7 @@ export function createAccountRetirement(deps: Dependencies) {
     }
 
     const detachedRelations = deps.stateManager.detachUserRelations(user.id);
-    for (const job of deps.jobStore.list(["access_probe"], 100_000)) {
+    for (const job of deps.jobStore.listProbesForAccount(user.id)) {
       const preferredUserId = String(job.payload?.preferredUserId || "");
       if (preferredUserId !== user.id) continue;
       deps.jobStore.updatePayload(job.id, { ...job.payload, preferredUserId: "" });

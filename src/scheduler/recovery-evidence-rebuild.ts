@@ -1,3 +1,4 @@
+import { sameJobSnapshot } from './core/job-snapshot.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -60,8 +61,7 @@ export function createRecoveryEvidenceRebuild(deps: Dependencies) {
     return deps.atomic(() => {
       const current = deps.jobs.findById(job.id);
       if (!deps.canRun() || epoch !== deps.generation() || !current
-        || JSON.stringify(current.payload) !== JSON.stringify(job.payload) || current.status !== job.status
-        || current.attempts !== job.attempts || current.leaseOwner !== job.leaseOwner) return { kind: 'stale' as const };
+        || !sameJobSnapshot(current, job)) return { kind: 'stale' as const };
       if (!deps.jobs.updatePayload(job.id, { ...job.payload,
         recoveryEvidenceRepair: { backupPath, repairedAt: deps.now(), source: 'reprobe', protectLocal: true } })) throw new Error('Recovery evidence preservation commit failed');
       const updated = deps.jobs.findById(job.id);

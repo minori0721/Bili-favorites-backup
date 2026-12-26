@@ -1031,6 +1031,66 @@ export class PersistentJobStore implements JobRepository {
     `).all(...kinds, ...statuses, ...excludeIds, Math.max(1, limit)), "board jobs");
   }
 
+  findByDedupeKeys(keys: string[]) {
+    const result = new Map<string, PersistentJobRecord>();
+    for (let i = 0; i < keys.length; i += 256) {
+      const batch = keys.slice(i, i + 256);
+      const rows = this.stateDatabase.db.prepare("SELECT * FROM jobs WHERE dedupe_key IN (" + batch.map(() => "?").join(",") + ")").all(...batch);
+      for (const job of decodeJobRows(rows, "jobs by dedupe keys")) result.set(job.dedupeKey, job);
+    }
+    return result;
+  }
+
+  listSourceDownloads(userId: string, bvid?: string) {
+    // A single video can be shared by unrelated accounts. For a specific BV
+    // all of its targets are inspected by the caller before changing anything.
+    if (bvid !== undefined) return this.listForSource(['download', 'quality_download'], { bvid });
+    return decodeJobRows(this.stateDatabase.db.prepare(`
+      SELECT * FROM jobs j WHERE kind IN ('download','quality_download') AND status<>'completed' AND (
+        user_id=@uid OR bvid IN (SELECT bvid FROM favorite_relations WHERE user_id=@uid)
+        OR CAST(json_extract(payload_json,'$.primaryUserId') AS TEXT)=@uid
+        OR CAST(json_extract(payload_json,'$.downloadUserId') AS TEXT)=@uid
+        OR CAST(json_extract(payload_json,'$.pausedForUserId') AS TEXT)=@uid
+        OR CAST(json_extract(payload_json,'$.target.userId') AS TEXT)=@uid
+        OR EXISTS (SELECT 1 FROM json_each(j.payload_json,'$.targets') t
+          WHERE CASE WHEN t.type='object' THEN CAST(json_extract(t.value,'$.userId') AS TEXT)=@uid ELSE 0 END)
+        OR EXISTS (SELECT 1 FROM json_each(j.payload_json,'$.detachedTargets') t
+          WHERE CASE WHEN t.type='object' THEN CAST(json_extract(t.value,'$.userId') AS TEXT)=@uid ELSE 0 END)
+      ) ORDER BY priority,not_before,created_at
+    `).all({uid:userId}), 'source downloads');
+  }
+
+  listForSource(kinds: PersistentJobKind[], scope: {userId?: string; mediaId?: number; bvid?: string}) {
+    if (!kinds.length) return [];
+    const filters = ["kind IN (" + kinds.map(() => "?").join(",") + ")", "status <> 'completed'"];
+    const values: (string | number)[] = [...kinds];
+    for (const [column, value] of [['user_id', scope.userId], ['media_id', scope.mediaId], ['bvid', scope.bvid]] as const) {
+      if (value !== undefined) { filters.push(column + '=?'); values.push(value); }
+    }
+    return decodeJobRows(this.stateDatabase.db.prepare("SELECT * FROM jobs WHERE " + filters.join(' AND ')
+      + " ORDER BY priority, not_before, created_at").all(...values), "source jobs");
+  }
+
+  sourceTransferRunning(kinds: PersistentJobKind[], userId: string, mediaId: number, bvid?: string) {
+    if (!kinds.length) return false;
+    const sql = "SELECT 1 FROM jobs WHERE kind IN (" + kinds.map(() => "?").join(",")
+      + ") AND status IN ('leased','running') AND user_id=? AND media_id=? AND "
+      + (bvid === undefined ? "bvid IS NOT NULL AND bvid<>''" : "bvid=?") + " LIMIT 1";
+    return Boolean(this.stateDatabase.db.prepare(sql).get(...kinds, userId, mediaId, ...(bvid === undefined ? [] : [bvid])));
+  }
+
+  listProbesForAccount(userId: string) {
+    return decodeJobRows(this.stateDatabase.db.prepare(
+      "SELECT * FROM jobs WHERE kind='access_probe' AND status<>'completed' AND CAST(json_extract(payload_json,'$.preferredUserId') AS TEXT)=? ORDER BY priority,not_before,created_at"
+    ).all(userId), "account probes");
+  }
+
+  listWakeableProbes() {
+    return decodeJobRows(this.stateDatabase.db.prepare(
+      "SELECT * FROM jobs WHERE kind='access_probe' AND status IN ('pending','retry_wait') ORDER BY priority,not_before,created_at"
+    ).all(), "wakeable probes");
+  }
+
   list(kinds: PersistentJobKind[], limit = 1000) {
     if (kinds.length === 0) return [];
     const placeholders = kinds.map(() => "?").join(",");
@@ -1038,6 +1098,16 @@ export class PersistentJobStore implements JobRepository {
       SELECT * FROM jobs WHERE kind IN (${placeholders}) AND status<>'completed'
       ORDER BY priority ASC, not_before ASC, created_at ASC LIMIT ?
     `).all(...kinds, Math.max(1, limit)), "jobs");
+  }
+
+  legacyDownloadBlockers() {
+    const rows = this.stateDatabase.db.prepare(`
+      SELECT DISTINCT bvid FROM jobs WHERE status<>'completed' AND bvid IS NOT NULL AND bvid<>'' AND (
+        (kind='download' AND COALESCE(json_extract(payload_json,'$.legacyFailureKey'),'') IN ('',0))
+        OR (kind='access_probe' AND json_extract(payload_json,'$.purpose')='legacy_failure_classification')
+      )
+    `).all();
+    return new Set(decodeBvidProjectionRows(rows, "legacy recovery blockers").map(row => row.bvid));
   }
 
   listLegacyDownloadRecovery(limit = 10_000) {

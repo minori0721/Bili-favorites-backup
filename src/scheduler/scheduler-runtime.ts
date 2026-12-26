@@ -8,11 +8,11 @@ import { createRuntimeTimers, scheduleSystemTimer } from './runtime-timers.js';
 import type { SchedulerControl } from '../ports/scheduler-control.js';
 import { createArchiveTargets } from './archive-targets.js';
 import { createUpArchive } from './up-archive.js';
-import { createArchiveTaskAdmission } from './archive-task-admission.js';
+import { createTransferQueues, queueHighWater, type QueueFactory } from './transfer/queues.js';
 import crypto from "node:crypto";
 import {
 getVideoPageSnapshot,
-listFavoriteItemsPage,
+listFavoriteItemsPage, listFavoriteIdsPage, confirmUploaderOnly,
 resolveSelfVisibleFavoriteItem,
 type VideoPageSnapshotResult,
 type VideoPageSnapshotOptions
@@ -54,7 +54,7 @@ import { createDownloadFailureHandler } from './download-failure.js';
 import { createDownloadTaskFactory } from './download-task-factory.js';
 import { createEncodingRecoveryHandlers } from './encoding-recovery-handlers.js';
 import { createFavoriteScan } from './favorite-scan.js';
-import { TASK_LEASE_MS, TASK_HEARTBEAT_MS } from './task-lease.js';
+import { createDispatchClock } from './core/dispatch-clock.js';
 import { createLegacyCacheRecovery } from './legacy-cache-recovery.js';
 import { createLegacyQualityMigration } from './legacy-quality-migration.js';
 import { createLocalCapacity } from './local-capacity.js';
@@ -152,14 +152,14 @@ export interface SchedulerDependencies {
   onFatalError?: (error: Error) => void;
   scheduleTimer?: ScheduleTimer;
   leaseOwner?: string;
-  createQueue?: (stage: 'download' | 'upload' | 'verification', concurrency: number, maxSize: number) => TaskQueue;
+  createQueue?: QueueFactory;
   /** Application bootstrap owns recovery ordering and opens admission only in start(). */
   deferAdmissionUntilStart?: boolean;
   videoAccessProbe?: (cookie: BiliUser["cookie"], bvid: string, options?: VideoPageSnapshotOptions) => Promise<VideoPageSnapshotResult>;
   cacheInspector?: (rootDir: string, concurrency?: number) => Promise<DownloadCacheInspection>;
   remoteFileInspector?: typeof inspectRemoteFileSize;
   refreshAccount?: (userId: string, reason: 'on_error') => Promise<void>;
-  biliContent?: Pick<BiliContentPort, 'listPage' | 'selfVisible'>;
+  biliContent?: Pick<BiliContentPort, 'listPage' | 'selfVisible' | 'listIds' | 'confirmHidden'>;
   remoteStorage?: Pick<RemoteStoragePort, 'list' | 'verify' | 'inspect'>;
   legacyTempDir?: string;
   clock?: ClockPort;
@@ -205,7 +205,7 @@ export class SchedulerRuntime implements SchedulerControl {
   private readonly legacyCacheRecovery: ReturnType<typeof createLegacyCacheRecovery>;
   private readonly staleActiveBackupMs = 20 * 60_000;
   private remoteStorage?: Pick<RemoteStoragePort, 'list' | 'verify' | 'inspect'>;
-  private readonly biliContent?: Pick<BiliContentPort, 'listPage' | 'selfVisible'>;
+  private readonly biliContent?: Pick<BiliContentPort, 'listPage' | 'selfVisible' | 'listIds' | 'confirmHidden'>;
   private readonly remoteVerificationIO = createRemoteVerificationIO({
     list: remotePath => this.remoteStorage?.list(remotePath) || listRemoteDir(this.configStore.get(), remotePath),
     now:()=>this.now(),sleep:ms => this.sleep(ms),
@@ -215,11 +215,10 @@ export class SchedulerRuntime implements SchedulerControl {
   private readonly downloadAdmissionPolicy!: ReturnType<typeof createDownloadAdmissionPolicy>;
   private readonly favoriteScan: ReturnType<typeof createFavoriteScan>;
   private readonly localCleanup: ReturnType<typeof createLocalCleanup>;
-  private readonly projectionRefreshIntervalMs = 10_000;
+  private readonly dispatchClock: ReturnType<typeof createDispatchClock>;
   private readonly remoteScan: ReturnType<typeof createRemoteScan>;
   private readonly accessProbes: ReturnType<typeof createAccessProbes>;
   private readonly localCapacity: ReturnType<typeof createLocalCapacity>;
-  private readonly persistentJobWakeMinMs = 1_000;
   private readonly videoAccessProbe: NonNullable<SchedulerDependencies["videoAccessProbe"]>;
   private readonly cacheInspector: NonNullable<SchedulerDependencies["cacheInspector"]>;
   private readonly remoteFileInspector: NonNullable<SchedulerDependencies["remoteFileInspector"]>;
@@ -309,14 +308,9 @@ export class SchedulerRuntime implements SchedulerControl {
       clock: clock ? {now: () => clock.now(), sleep: ms => clock.sleep(ms)} : undefined,
       stopProducers: () => this.stopWorkProducers(),
       beginDrain: () => {
-        dependencies.upScan?.stop();
-        this.syncWorkflow?.stop();
-        this.accessProbeWorkflow?.stop();
-        this.downloadAdmission?.stop();
-        this.transferRuntime?.stop();
-        this.qualityWorkflow.stop();
+        this.stopProducers();
         this.localCapacity.stop();
-        this.ensureLeaseHeartbeat();
+        this.dispatchClock.heartbeat();
       },
       busy: () => this.workState?.isBusy() ?? true,
       releaseWork: () => {
@@ -341,18 +335,22 @@ export class SchedulerRuntime implements SchedulerControl {
         this.localCleanup.reset(); this.localCapacity.reset();
       },
       resumeAfterRebind: () => {
-        dependencies.upScan?.start();
-        this.syncWorkflow.start();
-        this.accessProbeWorkflow.start();
-        this.downloadAdmission.start();
-        this.transferRuntime.start();
-        this.qualityWorkflow.start();
+        this.startProducers();
         this.reconcileTransferSessionRecoveryJobs(true); this.ensurePersistedAvailabilityProbes();
         this.localCleanup.startSweep(); this.dispatchPersistentJobs();
       },
     });
     this.polling = createPollingSchedule({ schedule: dependencies.scheduleTimer ?? scheduleSystemTimer, now: this.now, random: this.random, run: () => { void this.tick(); } });
     this.jobStore = new PersistentJobStore(this.stateManager.getDatabase(), {normalizeRecovery:false, now:this.now});
+    this.dispatchClock = createDispatchClock({
+      timers: this.timers, now: this.now,
+      canProduce: () => this.runtime.accepting && !this.maintenance.isAnyLocked(),
+      canRenew: () => !this.runtime.closed && !this.runtime.failure,
+      renew: () => { this.persistentJobDispatcher.renewLeases(); this.accessProbeWorkflow.renewLease(); },
+      refresh: () => { this.refreshRecoveryProjection(); this.localCapacity.refreshAndWake(); },
+      nextDue: () => this.jobStore.nextDueAt(this.leaseOwner),
+      dispatch: () => this.dispatchPersistentJobs(),
+    });
     this.transferSessions = new TransferSessionStore(this.stateManager.getDatabase());
     // Recovery workflows consume the upload circuit during construction. Keep
     // the circuit's owner ahead of those workflows so construction never
@@ -450,10 +448,14 @@ export class SchedulerRuntime implements SchedulerControl {
       failed: error => console.warn(`[Scheduler] Failed to refresh local cache state: ${safeErrorSummary(error)}`),
     });
     this.favoriteScan = createFavoriteScan({
+      reportShadow: process.env.BFB_FAVORITE_SHADOW === '1'
+        ? report => console.info('[FavoriteShadow]', JSON.stringify(report)) : undefined,
       deletions: { folder: (u,m) => this.stateManager.getDatabase().isArchiveFolderDeletionActive(u,m), source: (u,m,b) => this.stateManager.getDatabase().isArchiveSourceDeletionActive(u,m,b) },
       state: this.stateManager, users: this.userStore, now: this.now, random: this.random, sleep: this.sleep,
       generation: () => this.runtime.generation,
       canRun: () => this.runtime.accepting && !this.maintenance.isAnyLocked(),
+      listIds: this.biliContent ? this.biliContent.listIds : listFavoriteIdsPage,
+      confirmHidden: this.biliContent ? this.biliContent.confirmHidden : confirmUploaderOnly,
       listPage: this.biliContent?.listPage || listFavoriteItemsPage,
       refreshAccount: dependencies.refreshAccount ?? (() => Promise.reject(new Error('Account refresh service is unavailable'))),
       resolveSelfVisible: this.biliContent?.selfVisible || resolveSelfVisibleFavoriteItem,
@@ -514,24 +516,23 @@ export class SchedulerRuntime implements SchedulerControl {
     const config = this.configStore.get();
     this.transferRuntime.restore(this.stateManager.getUploadCooldown());
     const persistedApiCooldown = this.stateManager.getDownloadApiCooldown();
-    const createQueue = dependencies.createQueue ?? ((_stage, concurrency, maxSize) => new TaskQueue(concurrency, maxSize));
-    this.downloadQueue = createQueue('download', config.concurrentDownloads || 1, this.queueHighWater(config.concurrentDownloads, config.queuePrefetchLimit));
-    this.uploadQueue = createQueue('upload', config.concurrentUploads || 2, this.queueHighWater(config.concurrentUploads, config.queuePrefetchLimit));
-    this.verificationQueue = createQueue('verification',
-      Math.max(1, Math.min(10, config.remoteVerifyConcurrency || 3)),
-      this.queueHighWater(config.remoteVerifyConcurrency || 3, config.queuePrefetchLimit)
-    );
-    const admitArchiveTask=createArchiveTaskAdmission({
-      blocked:(u,m,b)=>this.stateManager.getDatabase().isArchiveSourceDeletionBlocked(u,m,b),
-      state:this.stateManager,jobs:this.jobStore,leaseOwner:this.leaseOwner,
+    const queues = createTransferQueues(config, {
+      createQueue: dependencies.createQueue,
+      archive: {
+        blocked: (user, folder, bvid) => this.stateManager.getDatabase().isArchiveSourceDeletionBlocked(user, folder, bvid),
+        state: this.stateManager, jobs: this.jobStore, leaseOwner: this.leaseOwner,
+      },
+      markRunning: (id, owner, duration) => this.jobStore.markRunning(id, owner, duration),
+      fail: error => this.failRuntime(error),
+      download: task => this.canStartDownloadTask(task),
+      remoteAllowed: task => this.runtime.accepting && !this.maintenance.isLocked('cleanup')
+        && !this.maintenance.isLocked('path_migration') && !this.maintenance.archiveTaskBlocked(task),
+      allowStart: key => this.transferRuntime.circuit.allowUploadStart(key),
+      uploadKey: task => this.transferWorkflow.uploadTaskKey(task),
     });
-    for (const queue of [this.downloadQueue, this.uploadQueue, this.verificationQueue]) {
-      queue.setBeforeRun(task => {
-        if(task.persistentJobId && !this.jobStore.markRunning(task.persistentJobId,this.leaseOwner,TASK_LEASE_MS))return false;
-        return queue===this.verificationQueue || admitArchiveTask(task);
-      });
-      queue.setFailureHandler(error => this.failRuntime(error));
-    }
+    this.downloadQueue = queues.download;
+    this.uploadQueue = queues.upload;
+    this.verificationQueue = queues.verification;
     this.downloadAdmission = createDownloadAdmission({
       state: this.stateManager,
       now: this.now,
@@ -643,22 +644,12 @@ export class SchedulerRuntime implements SchedulerControl {
       wakeChargingAccessProbes: this.wakeChargingAccessProbes.bind(this),
       dispatchPersistentJobs: () => this.dispatchPersistentJobs(), generation: () => this.runtime.generation, now: () => this.now(),
     });
-    this.downloadQueue.setStartGate((task) => {
-      if (!(task instanceof DownloadTask) && !(task instanceof QualityUpgradeDownloadTask)) return false;
-      return this.canStartDownloadTask(task);
-    });
-    this.uploadQueue.setStartGate((task) => this.runtime.accepting && !this.maintenance.isLocked('cleanup') && !this.maintenance.isLocked('path_migration')
-      && !this.maintenance.archiveTaskBlocked(task)
-      && this.transferRuntime.circuit.allowUploadStart(this.transferWorkflow.uploadTaskKey(task)));
-    this.verificationQueue.setStartGate((task) => this.runtime.accepting && !this.maintenance.isLocked('cleanup') && !this.maintenance.isLocked('path_migration')
-      && !this.maintenance.archiveTaskBlocked(task)
-      && this.transferRuntime.circuit.allowUploadStart(`verify:${task.bvid || task.id}`));
     this.persistentJobDispatcher = createPersistentJobDispatcher({
       configStore: this.configStore, jobs: this.jobStore, downloadQueue: this.downloadQueue,
       uploadQueue: this.uploadQueue, verificationQueue: this.verificationQueue, sessions: this.transferSessions,
       leaseOwner: this.leaseOwner, now: this.now, accepting: () => this.runtime.accepting,
       maintenanceLocked: () => this.maintenance.isAnyLocked(),
-      queueHighWater: (concurrency, prefetch) => this.queueHighWater(concurrency, prefetch),
+      queueHighWater,
       canCreateDownloadTask: () => this.canCreateDownloadTask(),
       dispatchChargingAccessProbe: () => this.dispatchChargingAccessProbe(),
       buildDownloadTask: job => this.buildDownloadTask(job),
@@ -891,7 +882,7 @@ export class SchedulerRuntime implements SchedulerControl {
       verificationQueue: this.verificationQueue,
       localCapacity: this.localCapacity,
       dispatchPersistentJobs: () => this.dispatchPersistentJobs(),
-      queueHighWater: (concurrency, prefetch) => this.queueHighWater(concurrency, prefetch),
+      queueHighWater,
       start: () => this.start(),
     });
     this.statusProjection = createSchedulerStatusProjection({
@@ -950,29 +941,7 @@ export class SchedulerRuntime implements SchedulerControl {
       this.refreshRecoveryProjection(true);
       if (this.transferRuntime.circuit.getSnapshot().state !== "closed") this.transferWorkflow.scheduleUploadProbe();
     });
-    if (!this.timers.has('projection')) {
-      this.timers.start('projection', () => {
-        if (!this.runtime.accepting || this.maintenance.isAnyLocked()) return;
-        this.refreshRecoveryProjection();
-        this.localCapacity.refreshAndWake();
-      }, this.projectionRefreshIntervalMs, true);
-    }
-    this.ensureLeaseHeartbeat();
-  }
-
-  private renewActiveLeases() {
-    this.persistentJobDispatcher.renewLeases();
-    this.accessProbeWorkflow.renewLease();
-  }
-
-  private ensureLeaseHeartbeat() {
-    if (this.runtime.closed || this.runtime.failure) return;
-    if (this.timers.has('heartbeat')) return;
-    this.timers.start('heartbeat', () => this.renewActiveLeases(), TASK_HEARTBEAT_MS, true);
-  }
-
-  private queueHighWater(concurrency = 1, batchSize = 25) {
-    return Math.max(Math.max(1, concurrency) * 2, Math.max(5, batchSize));
+    this.dispatchClock.start();
   }
 
   private buildUploadVerificationJobs(task: UploadTask, files: Array<{
@@ -1079,12 +1048,7 @@ export class SchedulerRuntime implements SchedulerControl {
   }
 
   private schedulePersistentJobWake() {
-    this.timers.cancel('dispatch');
-    const nextAt = this.jobStore.nextDueAt(this.leaseOwner);
-    if (nextAt === undefined) return;
-    this.timers.start('dispatch', () => {
-      this.dispatchPersistentJobs();
-    }, Math.max(this.persistentJobWakeMinMs, nextAt - this.now()));
+    this.dispatchClock.wake();
   }
 
   private buildLocalCleanupPlan(
@@ -1230,12 +1194,7 @@ export class SchedulerRuntime implements SchedulerControl {
     if (this.runtime.shuttingDown || this.runtime.rebinding) return false;
     this.initializeRuntime();
     if (!this.runtime.admit()) return false;
-    this.upScan?.start();
-    this.syncWorkflow.start();
-    this.accessProbeWorkflow.start();
-    this.downloadAdmission.start();
-    this.transferRuntime.start();
-    this.qualityWorkflow.start();
+    this.startProducers();
     const { pollIntervalMinutes } = this.configStore.get();
     const intervalMs = pollIntervalMinutes * 60 * 1000;
     if (!this.polling.start(intervalMs)) return false;
@@ -1281,13 +1240,26 @@ export class SchedulerRuntime implements SchedulerControl {
     this.runtimeConfig.updateInterval();
   }
 
-  private stopWorkProducers() {
+  private startProducers() {
+    this.upScan?.start();
+    this.syncWorkflow.start();
+    this.accessProbeWorkflow.start();
+    this.downloadAdmission.start();
+    this.transferRuntime.start();
+    this.qualityWorkflow.start();
+  }
+
+  private stopProducers() {
     this.upScan?.stop();
     this.syncWorkflow?.stop();
     this.accessProbeWorkflow?.stop();
     this.downloadAdmission?.stop();
     this.transferRuntime?.stop();
     this.qualityWorkflow.stop();
+  }
+
+  private stopWorkProducers() {
+    this.stopProducers();
     this.timers.stopProducers();
     this.polling.stop();
     this.recoveryAutomation.stop();

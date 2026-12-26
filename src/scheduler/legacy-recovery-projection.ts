@@ -8,7 +8,7 @@ import type { DownloadRecoveryCategory } from '../recovery-policy.js';
 import type { RecoveryIssueKind } from '../recovery-policy.js';
 import { sanitizeUploadText } from '../upload-health.js';
 interface Dependencies {
-  jobStore: Pick<JobRepository, 'list' | 'listLegacyDownloadRecovery' | 'complete' | 'findLegacyDownloadRecovery' | 'updatePayload' | 'enqueue'>;
+  jobStore: Pick<JobRepository, 'legacyDownloadBlockers' | 'listLegacyDownloadRecovery' | 'complete' | 'findLegacyDownloadRecovery' | 'updatePayload' | 'enqueue'>;
   userStore: Pick<UserStore, 'list'>;
   configStore: Pick<ConfigStore, 'get'>;
   database(): Pick<StateDatabase, 'listPermanentFailureRecoveryRelations' | 'isArchiveSourceDeletionBlocked'>;
@@ -21,18 +21,7 @@ export function createLegacyRecoveryProjection(deps: Dependencies) {
   }
 
   function eligibleLegacyDownloadFailures(limit = 1_000) {
-    const jobsByBvid = new Set(
-      deps.jobStore.list(["download"], 100_000)
-        .filter((job) => !job.payload?.legacyFailureKey)
-        .map((job) => String(job.bvid || ""))
-        .filter(Boolean),
-    );
-    const legacyClassificationBvids = new Set(
-      deps.jobStore.list(["access_probe"], 10_000)
-        .filter((job) => job.payload?.purpose === "legacy_failure_classification")
-        .map((job) => String(job.bvid || ""))
-        .filter(Boolean),
-    );
+    const blocked = deps.jobStore.legacyDownloadBlockers();
     const seen = new Set<string>();
     const eligible: Array<{
       record: ReturnType<StateDatabase['listPermanentFailureRecoveryRelations']>[number];
@@ -46,7 +35,7 @@ export function createLegacyRecoveryProjection(deps: Dependencies) {
     for (const record of deps.database().listPermanentFailureRecoveryRelations(limit)) {
       const relation = record.relation;
       const bvid = String(relation.bvid || record.failure.bvid || "");
-      if (!bvid || jobsByBvid.has(bvid) || legacyClassificationBvids.has(bvid)) continue;
+      if (!bvid || blocked.has(bvid)) continue;
       if (seen.has(legacyDownloadFailureIssueKey(relation.userId, relation.mediaId, bvid))) continue;
       if (!relation.activeInFavorite || relation.accountDetachedAt) continue;
       if (relation.favoriteUnavailable && !relation.selfVisible) continue;

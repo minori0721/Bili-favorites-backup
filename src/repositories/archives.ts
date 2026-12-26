@@ -12,6 +12,8 @@ export interface ArchiveRepository {
 
   getRelation(key: string): FavoriteRelation | undefined;
   listRelations(): FavoriteRelation[];
+  favoriteIndex(userId: string, mediaId: number): Map<string, {order: number | null; seen: number}>;
+  activeSourceIds(userId: string): Set<string>;
   listActiveRelations(): FavoriteRelation[];
   listRelationsForBvid(bvid: string): FavoriteRelation[];
   listRelationsForBvids(bvids: string[]): FavoriteRelation[];
@@ -45,6 +47,34 @@ export class SqliteArchiveRepository implements ArchiveRepository {
   listRelationsForBvid(bvid: string) {
     return (this.connection().prepare<unknown[], { payload_json: string }>("SELECT payload_json FROM favorite_relations WHERE bvid=?").all(bvid))
       .map((row) => this.decode(row.payload_json));
+  }
+
+  updateFavoriteOrder(userId: string, mediaId: number, changes: readonly {bvid: string; order: number; seen: number}[], at: string) {
+    const statement = this.connection().prepare(`
+      UPDATE favorite_relations
+      SET fav_order=@position, payload_json=json_set(payload_json,
+        '$.favOrder', @position, '$.favPage', @page, '$.favIndexInPage', @idx, '$.favOrderUpdatedAt', @at)
+      WHERE user_id=@userId AND media_id=@mediaId AND bvid=@bvid AND source_kind='favorite'
+        AND active_in_favorite=1 AND last_seen_at=@seen AND fav_order IS NOT @position
+    `);
+    for (const {bvid, order, seen} of changes) {
+      statement.run({userId, mediaId, bvid, seen, position: order, page: Math.ceil(order / 20), idx: (order - 1) % 20, at});
+    }
+  }
+
+  favoriteIndex(userId: string, mediaId: number) {
+    const rows = this.connection().prepare<[string, number], {bvid: string; fav_order: number | null; last_seen_at: number}>(`
+      SELECT bvid, fav_order, last_seen_at FROM favorite_relations
+      WHERE user_id=? AND media_id=? AND active_in_favorite=1 AND source_kind='favorite'
+    `).all(userId, mediaId);
+    return new Map(rows.map(row => [row.bvid, {order: row.fav_order, seen: row.last_seen_at}]));
+  }
+
+  activeSourceIds(userId: string) {
+    const rows = this.connection().prepare<[string], {bvid:string}>(
+      "SELECT DISTINCT bvid FROM favorite_relations WHERE user_id=? AND active_in_favorite=1 AND COALESCE(source_kind,'favorite')<>'manual'"
+    ).all(userId);
+    return new Set(rows.map(row => row.bvid));
   }
 
   listRelationsForBvids(bvids: string[]) {

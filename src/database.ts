@@ -1,3 +1,4 @@
+import { FolderPages } from './repositories/folder-pages.js';
 import { projectRemoteFilePreviews } from './remote-file-preview-projection.js';
 import { FAILURE_EVENTS_SCHEMA, trackFailures } from './repositories/failure-events.js';
 import Database from "better-sqlite3";
@@ -529,8 +530,6 @@ interface JobPayloadSqlRow { bvid: string; payload_json: string; }
 interface ExistsSqlRow { present?: number; blocked?: number; active?: number; }
 interface ChargingSummarySqlRow { count: number; last_checked_at: number | null; }
 interface LoadStateVideoSqlRow { bvid: string; payload_json: string; aggregate_status: VideoArchiveEntry['backupStatus'] | null; }
-interface FolderPageSqlRow { relation_json: string; video_json: string; }
-interface FolderSummarySqlRow { total: number; active_total: number; historical_total: number; uploaded: number; pending: number; pending_unavailable: number; uploaded_unavailable: number; total_filtered: number; }
 interface UnavailableKeySqlRow { bvid: string; media_id: number; last_seen_at: number; }
 interface UnavailableHydratedSqlRow { relation_json: string; video_json: string; processed: number; failed: number; }
 interface ExplainPlanSqlRow { id: number; parent: number; notused: number; detail: string; }
@@ -790,6 +789,7 @@ function refreshArchiveLibraryProjectionUnsafe(db: Database.Database, bvids?: st
 }
 
 export class StateDatabase {
+  private readonly folderPages = new FolderPages(() => this.db);
   readonly upSubscriptions = new SqliteUpSubscriptionRepository(() => this.db);
   private readonly recoveryRepository = new SqliteRecoveryRepository(() => this.db);
   private readonly cleanupPlans = new SqliteCleanupPlanRepository(() => this.db);
@@ -1752,6 +1752,13 @@ export class StateDatabase {
 
   listRelationsForBvid(bvid: string) { return this.archives.listRelationsForBvid(bvid); }
 
+  updateFavoriteOrder(...args: Parameters<SqliteArchiveRepository['updateFavoriteOrder']>) {
+    this.archives.updateFavoriteOrder(...args);
+  }
+
+  favoriteIndex(userId: string, mediaId: number) { return this.archives.favoriteIndex(userId, mediaId); }
+
+  activeSourceIds(userId: string) { return this.archives.activeSourceIds(userId); }
   listRelationsForBvids(bvids: string[]) { return this.archives.listRelationsForBvids(bvids); }
 
   listRemoteFilePreviewRecords(): RemoteFilePreviewVideoRecord[] {
@@ -1867,52 +1874,13 @@ export class StateDatabase {
   listRelationsForFolder(userId: string, mediaId: number) { return this.archives.listRelationsForFolder(userId, mediaId); }
 
   queryFolderPage(userId: string, mediaId: number, filter: string, offset: number, limit: number) {
-    const processed = "r.backup_status IN ('uploaded','verified','partial_verified')";
-    const unavailable = "v.bili_status='unavailable' AND r.self_visible=0";
-    const archivedUnavailable = `(${processed}) AND r.self_visible=0 AND r.source_kind!='manual' AND (r.favorite_unavailable=1 OR v.bili_status='unavailable')`;
-    const filterSql = filter === "uploaded" ? processed
-      : filter === "pending" ? `NOT (${processed}) AND NOT (${unavailable})`
-      : filter === "pending_unavailable" ? `NOT (${processed}) AND (${unavailable})`
-      : filter === "uploaded_unavailable" ? archivedUnavailable
-      : "1=1";
-    const base = "FROM favorite_relations r JOIN videos v ON v.bvid=r.bvid WHERE r.user_id=? AND r.media_id=?";
-    const rows = this.db.prepare(`
-      SELECT r.payload_json AS relation_json, v.payload_json AS video_json
-      ${base} AND (${filterSql})
-      ORDER BY r.active_in_favorite DESC,
-        CASE WHEN r.active_in_favorite=1 AND r.fav_order IS NULL THEN 1 ELSE 0 END,
-        CASE WHEN r.active_in_favorite=1 THEN r.fav_order END ASC,
-        r.last_seen_at DESC,
-        r.bvid ASC
-      LIMIT ? OFFSET ?
-    `).all(userId, mediaId, Math.max(1, limit), Math.max(0, offset)) as FolderPageSqlRow[];
-    const summary = this.db.prepare(`
-      SELECT COUNT(*) AS total,
-        SUM(CASE WHEN r.active_in_favorite=1 THEN 1 ELSE 0 END) AS active_total,
-        SUM(CASE WHEN r.active_in_favorite=0 THEN 1 ELSE 0 END) AS historical_total,
-        SUM(CASE WHEN ${processed} THEN 1 ELSE 0 END) AS uploaded,
-        SUM(CASE WHEN NOT (${processed}) AND NOT (${unavailable}) THEN 1 ELSE 0 END) AS pending,
-        SUM(CASE WHEN NOT (${processed}) AND (${unavailable}) THEN 1 ELSE 0 END) AS pending_unavailable,
-        SUM(CASE WHEN ${archivedUnavailable} THEN 1 ELSE 0 END) AS uploaded_unavailable,
-        SUM(CASE WHEN (${filterSql}) THEN 1 ELSE 0 END) AS total_filtered
-      ${base}
-    `).get(userId, mediaId) as FolderSummarySqlRow | undefined;
-    const summaryRow: FolderSummarySqlRow = summary || {
-      total: 0, active_total: 0, historical_total: 0, uploaded: 0, pending: 0,
-      pending_unavailable: 0, uploaded_unavailable: 0, total_filtered: 0,
-    };
-    const totalFiltered = Number(summaryRow.total_filtered || 0);
+    const page = this.folderPages.page(userId, mediaId, filter, offset, limit);
     return {
-      rows: rows.map((row) => ({
+      ...page,
+      rows: page.rows.map((row) => ({
         relation: decodeFavoriteRelation(parsePersistedJson(row.relation_json, 'favorite relation'), 'favorite relation'),
         video: decodeVideoPayload(parsePersistedJson(row.video_json, 'video'), 'video'),
       })),
-      summary: {
-        total: Number(summaryRow.total || 0), activeTotal: Number(summaryRow.active_total || 0),
-        historicalTotal: Number(summaryRow.historical_total || 0), uploaded: Number(summaryRow.uploaded || 0), pending: Number(summaryRow.pending || 0),
-        pendingUnavailable: Number(summaryRow.pending_unavailable || 0), uploadedUnavailable: Number(summaryRow.uploaded_unavailable || 0),
-      },
-      totalFiltered,
     };
   }
 

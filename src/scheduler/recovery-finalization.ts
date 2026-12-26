@@ -1,3 +1,4 @@
+import { sameJobSnapshot } from './core/job-snapshot.js';
 import type { PersistentJobRecord } from '../database.js';
 import type { JobRepository } from '../repositories/jobs.js';
 import type { TransferSessionRepository } from '../repositories/transfer-sessions.js';
@@ -65,7 +66,7 @@ export function createRecoveryFinalization(deps: Dependencies) {
     if (!deps.canRun()) return false;
     const current = deps.jobStore.findById(job.id);
     if (!current || !current.payload.awaitingManualRecovery) return false;
-    if (JSON.stringify(current.payload) !== JSON.stringify(job.payload) || current.attempts !== job.attempts || current.leaseOwner !== job.leaseOwner) return false;
+    if (!sameJobSnapshot(current, job)) return false;
     const payload = current.payload;
     const expectedGeneration = Number.isInteger(payload.sessionGeneration)
       ? Number(payload.sessionGeneration)
@@ -113,8 +114,7 @@ export function createRecoveryFinalization(deps: Dependencies) {
     if (!deps.canRun()) return false;
     const current = deps.jobStore.findById(job.id);
     if (!current || !current.payload.awaitingManualRecovery || current.payload.historyOnly) return false;
-    if (current.status !== job.status || current.attempts !== job.attempts || current.leaseOwner !== job.leaseOwner
-      || JSON.stringify(current.payload) !== JSON.stringify(job.payload)
+    if (!sameJobSnapshot(current, job)
       || current.payload.userDisposition === 'abandoned' || current.payload.lifecycleState === 'abandoned') return false;
     const userId = String(current.userId || "");
     const mediaId = Number(current.mediaId);
@@ -140,8 +140,7 @@ export function createRecoveryFinalization(deps: Dependencies) {
     try {
       deps.stateManager.runAtomic(() => {
         const live = deps.jobStore.findById(current.id);
-        if (!deps.canRun() || !live || live.status !== current.status || live.attempts !== current.attempts
-          || live.leaseOwner !== current.leaseOwner || JSON.stringify(live.payload) !== JSON.stringify(current.payload)) throw new RecoveryRejected();
+        if (!deps.canRun() || !live || !sameJobSnapshot(live, current)) throw new RecoveryRejected();
         const session = payload.sessionId ? deps.transferSessions.get(String(payload.sessionId)) : null;
         if (payload.sessionId && !session) throw new RecoveryRejected();
         if (session) {

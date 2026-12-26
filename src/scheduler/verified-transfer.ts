@@ -1,3 +1,4 @@
+import { matchesTransferProof } from './transfer/proof-set.js';
 import type { StateManager, LocalCleanupPlan } from '../state.js';
 import type { TransferSessionRepository } from '../repositories/transfer-sessions.js';
 import type { JobRepository } from '../repositories/jobs.js';
@@ -44,8 +45,7 @@ export function commitVerifiedTransfer(dependencies: VerifiedTransferDependencie
     if (result.sessionId) {
       const session = sessions.assertGeneration(result.sessionId, result.sessionGeneration);
       const files = sessions.listFiles(session.id, session.generation);
-      if (files.length !== result.files.length || files.some(file => file.status !== 'verified'
-        || !result.files.some(item => item.path === file.finalPath && Number(item.size) === file.expectedSize))) {
+      if (files.some(file => file.status !== 'verified') || !matchesTransferProof(files, result.files)) {
         throw new Error('Upload proof set changed before commit');
       }
       sessions.updateSession(session.id, {phase:'completed', completedAt:now(), lastError:null}, session.generation);

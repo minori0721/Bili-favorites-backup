@@ -157,7 +157,7 @@ function createBiliClient(cookie: BiliCookie, uid: number, accessToken?: string)
   return new Client(auth);
 }
 
-async function requestBiliJson(cookie: BiliCookie, url: string, referer = "https://www.bilibili.com/") {
+async function requestBiliResponse(cookie: BiliCookie, url: string, referer = "https://www.bilibili.com/") {
   const client = createBiliClient(cookie, Number(cookie.DedeUserID), String(cookie.accessToken || ""));
   let responseBody: unknown;
   try {
@@ -175,7 +175,40 @@ async function requestBiliJson(cookie: BiliCookie, url: string, referer = "https
     }
     throw error;
   }
-  return decodeBiliEnvelope(responseBody);
+  return responseBody;
+}
+
+async function requestBiliJson(cookie: BiliCookie, url: string, referer?: string) {
+  return decodeBiliEnvelope(await requestBiliResponse(cookie, url, referer));
+}
+
+export const favoriteIdsPageSize = 1000;
+
+export function decodeFavoriteIdsPage(data: unknown): string[] {
+  if (!Array.isArray(data) || data.length > favoriteIdsPageSize) throw new BiliResponseFormatError('favorite.ids');
+  return data.map((item, index) => {
+    if (!isRecordValue(item) || item.type !== 2 || typeof item.bvid !== 'string'
+        || !/^BV[a-zA-Z0-9]{10}$/.test(item.bvid) || (item.bv_id !== undefined && item.bv_id !== item.bvid)) {
+      throw new BiliResponseFormatError('favorite.ids[' + index + ']');
+    }
+    return item.bvid;
+  });
+}
+
+export async function listFavoriteIdsPage(cookie: BiliCookie, mediaId: number, page: number) {
+  const params = new URLSearchParams({ media_id: String(mediaId), pn: String(page), platform: 'web' });
+  return decodeFavoriteIdsPage(await requestBiliJson(cookie, 'https://api.bilibili.com/x/v3/fav/resource/ids?' + params));
+}
+
+export async function confirmUploaderOnly(cookie: BiliCookie, bvid: string) {
+  const response = await requestBiliResponse(cookie, 'https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid));
+  requireUploaderOnly(response);
+}
+
+export function requireUploaderOnly(response: unknown) {
+  if (record(record(response).data).code === 62012) return;
+  decodeBiliEnvelope(response, 'favorite.view');
+  throw new BiliResponseFormatError('favorite.pagination.unexplained_gap');
 }
 
 function onlineItemFromRaw(raw: unknown, kind: OnlineContentKind, index: number): OnlineContentItem {
@@ -526,7 +559,7 @@ export async function getFavoriteFolderCover(cookie: BiliCookie, mediaId: number
   return cover || undefined;
 }
 
-export function decodeFavoriteItemsPage(data: unknown, page: number, pageSize: number): FavoriteItemsPage {
+export function decodeFavoriteItemsPage(data: unknown, page: number, pageSize: number, reconcile = false): FavoriteItemsPage {
   if (!isRecordValue(data)) throw new BiliResponseFormatError("favorite.data");
   if (!Array.isArray(data.medias)) throw new BiliResponseFormatError("favorite.medias");
   const items = data.medias.map((value, index) => {
@@ -565,7 +598,7 @@ export function decodeFavoriteItemsPage(data: unknown, page: number, pageSize: n
     : rawHasMore === 0 || rawHasMore === false
       ? false
       : total !== undefined && page * pageSize < total;
-  if (hasMore && items.length === 0) throw new BiliResponseFormatError('favorite.pagination.empty_continuation');
+  if (hasMore && items.length === 0 && !(reconcile && total !== undefined)) throw new BiliResponseFormatError('favorite.pagination.empty_continuation');
   return { items, page, pageSize, hasMore, total };
 }
 
@@ -573,7 +606,8 @@ export async function listFavoriteItemsPage(
   cookie: BiliCookie,
   mediaId: number,
   page = 1,
-  pageSize = 20
+  pageSize = 20,
+  reconcile = false
 ): Promise<FavoriteItemsPage> {
   const clientAccess = String(cookie.accessToken || "");
   const client = createBiliClient(cookie, Number(cookie.DedeUserID), clientAccess);
@@ -610,7 +644,7 @@ export async function listFavoriteItemsPage(
     throw error;
   }
 
-  return decodeFavoriteItemsPage(decodeBiliEnvelope(responseBody, "favorite"), page, pageSize);
+  return decodeFavoriteItemsPage(decodeBiliEnvelope(responseBody, "favorite"), page, pageSize, reconcile);
 }
 
 export interface VideoPageSnapshotResult {

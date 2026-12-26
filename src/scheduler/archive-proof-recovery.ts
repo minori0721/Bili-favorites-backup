@@ -1,3 +1,4 @@
+import { sameJobSnapshot } from './core/job-snapshot.js';
 import path from 'node:path';
 import type { StateManager } from '../state.js';
 import type { JobRepository } from '../repositories/jobs.js';
@@ -96,8 +97,7 @@ export function createArchiveProofRecovery(deps: Dependencies) {
           try {
             deps.stateManager.runAtomic(() => {
               const current = deps.jobStore.findById(job.id);
-              if (!current || current.status !== job.status || current.attempts !== job.attempts
-                || current.leaseOwner !== job.leaseOwner || JSON.stringify(current.payload) !== JSON.stringify(job.payload)
+              if (!current || !sameJobSnapshot(current, job)
                 || deps.transferSessions.findForTarget(job.userId, job.mediaId, bvid)
                 || !isPlainObsoleteArchiveRecovery(current)
                 || !deps.stateManager.restoreExistingArchiveProof(bvid, job.userId, job.mediaId, proof)

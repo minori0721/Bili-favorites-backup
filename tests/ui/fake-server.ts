@@ -3,6 +3,7 @@ import express from "express";
 import type { Socket } from "node:net";
 import path from 'node:path';
 import { renderAppPage } from "../../src/web.js";
+import { actualQualityLabel, validBrowserMediaMetadata } from '../../src/media-metadata.js';
 import { serveAppAsset } from "../../src/web/server/assets.js";
 import {createUpUiFixture} from './up-fixture.js';
 import {createUpSubscriptionRouter} from '../../src/http/up-subscriptions.js';
@@ -326,6 +327,14 @@ app.post('/__test/cleanup-busy',(req,res)=>{state.cleanupBusy=req.body.busy===tr
 app.get('/assets/app/:name', serveAppAsset);
 app.get('/assets/vendor/artplayer-5.4.0.js',(_request,response)=>response.sendFile(path.resolve('node_modules/artplayer/dist/artplayer.js')));
 app.get('/api/users/:id/favorites/:mediaId/playback/files/:file',(_request,response)=>response.sendFile(path.resolve('tests/fixtures/playback-demo.mp4')));
+app.put('/api/users/:id/favorites/:mediaId/playback/files/:file/media-metadata',(request,response) => {
+  const metadata = validBrowserMediaMetadata(request.body || {});
+  if (!metadata || !request.body?.fingerprint) {
+    response.status(400).json({success:false,message:'Invalid playback media metadata'});
+    return;
+  }
+  response.json(ok({mediaMetadata:{...metadata,source:'browser'},actualQuality:actualQualityLabel(metadata)}));
+});
 app.get('/api/users/:id/favorites/:mediaId/playback/delivery/:file',(_request,response)=>response.json(ok({status:'proxy'})));
 app.get('/api/playback/preparation-targets',(_request,response)=>response.json(ok({targets:[]})));
 app.post('/api/users/:id/favorites/:mediaId/playback/files/:file/prepare',(_request,response)=>response.json(ok({prepared:true})));

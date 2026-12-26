@@ -1,3 +1,4 @@
+import { sameJobSnapshot } from './core/job-snapshot.js';
 import type { PersistentJobRecord } from '../database.js';
 import type { JobRepository } from '../repositories/jobs.js';
 import type { StateManager, LocalCleanupPlan, RemoteFileRecord } from '../state.js';
@@ -19,8 +20,7 @@ export function commitRetainedRecovery(deps: RecoveryCommitDependencies, jobId: 
     return deps.state.runAtomic(() => {
       const current = deps.jobs.findById(jobId);
       if (!current) return null;
-      if (expected && (current.status !== expected.status || current.attempts !== expected.attempts
-        || current.leaseOwner !== expected.leaseOwner || JSON.stringify(current.payload) !== JSON.stringify(expected.payload))) return null;
+      if (expected && !sameJobSnapshot(current, expected)) return null;
       const payload: Record<string, unknown> = current.payload;
       const resumeOnly = allowResumeOnly
         && ['manual_wait', 'retry_wait', 'failed'].includes(current.status)
@@ -66,18 +66,20 @@ export function commitVerifiedRecovery(deps: RecoveryCommitDependencies, command
   deps.state.runAtomic(() => {
     const current = deps.jobs.findById(job.id);
     if (!current || current.payload.awaitingManualRecovery !== true
-      || current.attempts !== job.attempts || current.leaseOwner !== job.leaseOwner
-      || current.status !== job.status || JSON.stringify(current.payload) !== JSON.stringify(job.payload)) {
+      || !sameJobSnapshot(current, job)) {
       throw new Error('Recovery task changed before commit');
     }
     const active = deps.sessions.get(session.id);
     if (!active || active.generation !== expectedGeneration || active.phase === 'superseded') throw new Error('Recovery attempt changed before commit');
     const activeFiles = deps.sessions.listFiles(session.id, expectedGeneration);
     const contentProof = decodeUploadContentProof(current.payload.uploadContentProof);
-    if (files.length === 0 || activeFiles.length !== files.length || activeFiles.some(file => !hasUploadConfirmation(contentProof, active, file, command.confirmedContent)
-      || !files.some(expected => expected.relativePath === file.relativePath
-        && expected.finalPath === file.finalPath && expected.expectedSize === file.expectedSize
-        && expected.putAcceptedAt === file.putAcceptedAt))) {
+    const expectedByPath = new Map(files.map(file => [file.relativePath, file]));
+    if (files.length === 0 || expectedByPath.size !== files.length || activeFiles.length !== files.length || activeFiles.some(file => {
+      const expected = expectedByPath.get(file.relativePath);
+      expectedByPath.delete(file.relativePath);
+      return !expected || expected.finalPath !== file.finalPath || expected.expectedSize !== file.expectedSize
+        || expected.putAcceptedAt !== file.putAcceptedAt || !hasUploadConfirmation(contentProof, active, file, command.confirmedContent);
+    })) {
       throw new Error('Recovery file evidence changed before commit');
     }
     for (const file of files) {

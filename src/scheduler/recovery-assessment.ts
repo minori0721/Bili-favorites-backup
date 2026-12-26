@@ -1,3 +1,9 @@
+import {
+  recoveryDownloadPlan, describeInspectionFailure, type DownloadReadiness,
+} from './recovery-download-plan.js';
+import { matchesTransferProof } from './transfer/proof-set.js';
+import { sameJobSnapshot } from './core/job-snapshot.js';
+import { assessRemoteGroup, missingUploadReview } from './recovery-decision.js';
 import { causeLabel, readCause, storageIdentity, needsUploadRepair } from '../failure-diagnosis.js';
 import { inspectCandidate } from './candidate-review.js';
 import path from 'node:path';
@@ -7,22 +13,34 @@ import type { TransferSessionRepository } from '../repositories/transfer-session
 import type { ConfigStore } from '../config.js';
 import type { ExistingArchiveProof } from '../upload-preflight.js';
 import type { inspectRemoteFileSize } from '../uploader.js';
-import { classifyRemoteFailure, type RemoteFailureCategory, type RemoteFailureInfo } from '../remote-file-resolver.js';
+import { type RemoteFailureInfo } from '../remote-file-resolver.js';
 import { sanitizeUploadText } from '../upload-health.js';
 import { recordRemoteVisibilityObservation } from '../recovery-policy.js';
 import { AUTOMATIC_RECOVERY_REDOWNLOAD_LIMIT, isDailyUploadQuota } from './retry-policy.js';
 import { RECOVERY_AUTOMATION_INTERVAL_MS } from './recovery-automation.js';
-import { readTaskFailure } from './task-failure.js';
 import type { RecoveryAssessment } from './recovery-contracts.js';
 import type { RecoveryLockAccess } from './recovery-work.js';
 import { PersistedDomainDecodeError } from '../repositories/domain-decoders.js';
 import { decodeRecoveryFiles } from './recovery-projection.js';
 import { RecoveryEvidencePreservationError, type RecoveryEvidenceResult } from './recovery-evidence-rebuild.js';
 import { canResumePartialUpload } from './partial-upload-resume.js';
-import { contentProofForFile, decodeUploadContentProof, type UploadFileContent } from '../upload-content-proof.js';
+import {
+  contentProofForFile, decodeUploadContentProof, type UploadFileContent,
+} from '../upload-content-proof.js';
 import { createRemoteContentReader, type RemoteContentReader } from '../remote-content-inspection.js';
 type Session = NonNullable<ReturnType<TransferSessionRepository['get']>>;
 type Files = ReturnType<TransferSessionRepository['listFiles']>;
+interface AssessmentResult {
+  changed: boolean;
+  assessment?: RecoveryAssessment;
+  busy?: boolean;
+  stale?: boolean;
+  resolved?: boolean;
+  resumed?: boolean;
+  candidateStarted?: boolean;
+  redownloaded?: boolean;
+}
+
 interface Dependencies {
   jobStore: Pick<JobRepository, 'findById' | 'complete'>;
   transferSessions: Pick<TransferSessionRepository, 'get' | 'listFiles' | 'supersede'>;
@@ -36,7 +54,7 @@ interface Dependencies {
   generation(): number;
   rebuildEvidence(job: PersistentJobRecord): Promise<RecoveryEvidenceResult>;
   preserveForReprobe(job: PersistentJobRecord): Promise<RecoveryEvidenceResult>;
-  downloadReadiness(job: PersistentJobRecord, userInitiated?: boolean): 'eligible' | 'source_wait' | 'account_required' | 'stopped' | 'exhausted';
+  downloadReadiness(job: PersistentJobRecord, userInitiated?: boolean): DownloadReadiness;
   resumeUpload(job: PersistentJobRecord): boolean;
   recoveryAssessment(payload: unknown): RecoveryAssessment | null;
   captureExistingArchiveProof(userId: string, mediaId: number, bvid: string): ExistingArchiveProof | undefined;
@@ -54,55 +72,10 @@ function record(value: unknown): Record<string, unknown> {
 }
 /** Evaluates evidence without issuing uploads; actions go through explicit recovery admission. */
 export function createRecoveryAssessmentService(deps: Dependencies) {
-  function buildRemoteRecoveryAssessment(
-    localStatus: RecoveryAssessment["localStatus"],
-    error: unknown,
-    subject: string,
-  ): RecoveryAssessment {
-    const failure = classifyRemoteFailure(error);
-    const kindByCategory: Record<RemoteFailureCategory, RecoveryAssessment["kind"]> = {
-      transient: "remote_connection",
-      permission: "remote_permission",
-      unsupported: "remote_unsupported",
-      not_found: "remote_unknown",
-      conflict: "remote_unknown",
-      unknown: "remote_unknown",
-    };
-    const statusByCategory: Record<RemoteFailureCategory, RecoveryAssessment["remoteStatus"]> = {
-      transient: "transient",
-      permission: "permission",
-      unsupported: "unsupported",
-      not_found: "unknown",
-      conflict: "unknown",
-      unknown: "unknown",
-    };
-    const detail = sanitizeUploadText(readTaskFailure(error).message || error, 180);
-    const summary = failure.category === "transient"
-      ? `暂时无法连接 AList / OpenList 复核${subject}；系统会在后台自动重试，不会重复上传或删除文件。${detail ? `（${detail}）` : ""}`
-      : failure.category === "permission"
-        ? `AList / OpenList 拒绝了${subject}的只读复核，请检查存储认证；系统不会继续上传或删除文件。${detail ? `（${detail}）` : ""}`
-        : failure.category === "unsupported"
-          ? `AList / OpenList 不支持当前${subject}复核方法，需要人工确认后再处理。${detail ? `（${detail}）` : ""}`
-          : `AList / OpenList 返回了无法安全分类的${subject}错误，需要人工复核；系统不会猜测远端状态。${detail ? `（${detail}）` : ""}`;
-    return {
-      kind: kindByCategory[failure.category],
-      checkedAt: deps.now(),
-      nextCheckAt: failure.category === "transient" ? deps.now() + RECOVERY_AUTOMATION_INTERVAL_MS : undefined,
-      localStatus,
-      remoteStatus: statusByCategory[failure.category],
-      failureCategory: failure.category, inspectionStatus: failure.status,
-      operation: "inspect",
-      summary,
-    };
-  }
+  const buildRemoteRecoveryAssessment = (local: RecoveryAssessment['localStatus'], error: unknown, subject: string) =>
+    describeInspectionFailure(deps.now(), local, error, subject);
 
-  function sourceWaitAssessment(localStatus: RecoveryAssessment['localStatus'], previous: RecoveryAssessment | null): RecoveryAssessment {
-    const observation = recordRemoteVisibilityObservation(previous, deps.now());
-    return { kind: 'recovery_source_wait', checkedAt: deps.now(), ...observation, localStatus, remoteStatus: 'unknown',
-      summary: '当前来源暂不可用；已有文件保留，等待访问探测恢复后再继续独立下载。' };
-  }
-
-  async function assess(jobId: string, options: { force?: boolean; allowAutomatic?: boolean; userInitiatedDownload?: boolean } = {}) {
+  async function assess(jobId: string, options: { force?: boolean; allowAutomatic?: boolean; userInitiatedDownload?: boolean } = {}): Promise<AssessmentResult> {
     if (deps.recoveryJobLocks.has(jobId)) return { changed: false, busy: true };
     deps.recoveryJobLocks.add(jobId);
     const epoch = deps.generation();
@@ -112,8 +85,7 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
       && storageIdentity(deps.configStore.get()) === storage;
     const current = () => {
       const live = deps.jobStore.findById(jobId);
-      return active() && job && live && live.status === job.status && live.attempts === job.attempts
-        && live.leaseOwner === job.leaseOwner && JSON.stringify(live.payload) === JSON.stringify(job.payload);
+      return active() && job && live && sameJobSnapshot(live, job);
     };
     const update = (assessment: RecoveryAssessment) => {
       if (!current()) return false;
@@ -125,6 +97,22 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
       const result = await deps.remoteFileInspector(deps.configStore.get(), remotePath, expectedSize);
       if (!current()) throw new Error('Recovery operation became stale');
       return result;
+    };
+    const recoverDownload = async (target: PersistentJobRecord, local: RecoveryAssessment['localStatus'],
+      previous: RecoveryAssessment | null, remoteMissing = false) => {
+      const plan = recoveryDownloadPlan(deps.downloadReadiness(target, options.userInitiatedDownload),
+        !!options.allowAutomatic, local, previous, deps.now(), remoteMissing);
+      if (plan.action === 'wait') return {changed: update(plan.assessment), assessment: plan.assessment};
+      if (plan.action === 'review') return;
+      if (plan.action === 'preserve') {
+        const protectedEvidence = await deps.preserveForReprobe(target);
+        if (protectedEvidence.kind === 'stale' || protectedEvidence.kind === 'blocked') return {changed: false, stale: true};
+        target = protectedEvidence.job;
+        job = target;
+      }
+      if (!current()) return {changed: false, stale: true};
+      if (deps.queueFreshDownloadForRecovery(target, local, options.userInitiatedDownload === true))
+        return {changed: true, resolved: true, redownloaded: true};
     };
     try {
       if (!active()) return { changed: false, stale: true };
@@ -168,33 +156,9 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
       if (!current()) return { changed: false, stale: true };
       if (rebuilt.kind === 'blocked') {
         if (rebuilt.canReprobe) {
-          const readiness = deps.downloadReadiness(job, options.userInitiatedDownload);
-          if (readiness === 'eligible' && options.allowAutomatic) {
-            const protectedEvidence = await deps.preserveForReprobe(job);
-            if (protectedEvidence.kind === 'stale' || protectedEvidence.kind === 'blocked') return { changed: false, stale: true };
-            job = protectedEvidence.job;
-            if (!current()) return { changed: false, stale: true };
-            if (deps.queueFreshDownloadForRecovery(job, 'unknown', options.userInitiatedDownload === true)) return { changed: true, resolved: true, redownloaded: true };
-          }
-          if (readiness === 'eligible' && !options.allowAutomatic) {
-            const assessment: RecoveryAssessment = { kind: 'recovery_evidence_wait', checkedAt: deps.now(),
-              nextCheckAt: deps.now() + RECOVERY_AUTOMATION_INTERVAL_MS, localStatus: 'unknown', remoteStatus: 'unknown',
-              summary: '当前复核没有上传或删除文件；后台将尝试独立下载恢复，原记录与文件继续保留。' };
-            return { changed: update(assessment), assessment };
-          }
-          if (readiness === 'source_wait') {
-            const assessment = sourceWaitAssessment('unknown', previous);
-            return { changed: update(assessment), assessment };
-          }
-          if (readiness === 'exhausted' || readiness === 'account_required' || readiness === 'stopped') {
-            const assessment: RecoveryAssessment = { kind: readiness === 'exhausted' ? 'download_retry_exhausted'
-              : readiness === 'account_required' ? 'download_account_required' : 'manual_review',
-              checkedAt: deps.now(), localStatus: 'unknown', remoteStatus: 'unknown',
-              summary: readiness === 'exhausted' ? `系统已安排 ${AUTOMATIC_RECOVERY_REDOWNLOAD_LIMIT} 次独立下载恢复，请检查失败原因后再重试。`
-                : readiness === 'account_required' ? '当前没有可用的下载账号，任务与文件保留，需恢复账号授权后再继续。'
-                  : '收藏来源已停止或解除关联，未自动重建任务，已有文件保留。' };
-            return { changed: update(assessment), assessment };
-          }
+          const result = await recoverDownload(job, 'unknown', previous);
+          if (result) return result;
+          if (!current()) return {changed: false, stale: true};
         }
         const assessment: RecoveryAssessment = { kind: 'manual_review', checkedAt: deps.now(), localStatus: 'unknown', remoteStatus: 'unknown',
           summary: `恢复证据无法自动重建，文件已保留：${rebuilt.reason}` };
@@ -214,8 +178,7 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
         }
         const priorFiles = session.generation > 1 ? deps.transferSessions.listFiles(session.id, session.generation - 1) : [];
         const matching = proof && priorFiles.length > 0 && priorFiles.every((file) => file.status === "verified" && (file.putAcceptedAt || file.verifiedAt))
-          && priorFiles.length === proof.files.length
-          && priorFiles.every((file) => proof!.files.some((item) => item.path === file.finalPath && item.size === file.expectedSize))
+          && matchesTransferProof(priorFiles, proof.files)
           && deps.isVerifiedArchiveProofForRecovery({ payload: { ...payload, files: priorFiles.map((file) => file.relativePath) } }, proof);
         let confirmed = false;
         try {
@@ -265,11 +228,11 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
           if (!update(assessment)) return { changed: false, stale: true };
           return { changed: true, assessment };
         }
-        const ready = candidateResults.length === candidateFiles.length
-          && candidateResults.every((result) => result.status === "verified");
-        const candidateHasUnknown = candidateResults.some((result) => result.status === "unknown");
-        const candidateFailure = candidateResults.find(result => result.status === 'unknown' && result.failure)?.failure;
-        const retryCandidate = candidateHasUnknown && candidateFailure?.category === 'transient';
+        const group = assessRemoteGroup(candidateResults);
+        const ready = candidateResults.length === candidateFiles.length && group.complete;
+        const candidateHasUnknown = Boolean(group.primary);
+        const candidateFailure = group.primary?.failure;
+        const retryCandidate = group.retry;
         const assessment: RecoveryAssessment = ready
           ? {
             kind: "conflict_candidate_ready",
@@ -279,8 +242,7 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
             summary: "正式旧路径保持不变，新文件候选已完整验证；请选择保留现有归档或采用候选。",
           }
           : {
-            kind: candidateHasUnknown ? (candidateFailure?.category === 'permission' ? 'remote_permission'
-              : candidateFailure?.category === 'unsupported' ? 'remote_unsupported' : retryCandidate ? 'remote_connection' : 'remote_unknown') : "manual_review",
+            kind: candidateHasUnknown ? group.kind : "manual_review",
             checkedAt: deps.now(),
             nextCheckAt: retryCandidate ? deps.now() + RECOVERY_AUTOMATION_INTERVAL_MS : undefined,
             failureCategory: candidateFailure?.category,
@@ -308,15 +270,16 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
           if (!update(assessment)) return { changed: false, stale: true };
           return { changed: true, assessment };
         }
-        if (oldResults.length === existingProof.files.length && oldResults.every((result) => result.status === "verified")) {
+        const oldGroup = assessRemoteGroup(oldResults);
+        if (oldResults.length === existingProof.files.length && oldGroup.complete) {
           const changed = deps.finalizeRetainedArchiveRecovery(job, existingProof);
           return { changed, resolved: changed };
         }
-        if (oldResults.some((result) => result.status === "unknown")) {
-          const failure = oldResults.find(result => result.status === 'unknown' && result.failure)?.failure;
-          const retry = failure?.category === 'transient';
+        if (oldGroup.primary) {
+          const failure = oldGroup.primary.failure;
+          const retry = oldGroup.retry;
           const assessment: RecoveryAssessment = {
-            kind: failure?.category === 'permission' ? 'remote_permission' : failure?.category === 'unsupported' ? 'remote_unsupported' : retry ? 'remote_connection' : 'remote_unknown',
+            kind: oldGroup.kind,
             checkedAt: deps.now(), nextCheckAt: retry ? deps.now() + RECOVERY_AUTOMATION_INTERVAL_MS : undefined,
             failureCategory: failure?.category,
             localStatus: deps.inspectRecoveryLocalFiles(job).status,
@@ -330,31 +293,9 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
       const local = deps.inspectRecoveryLocalFiles(job);
       if (!local.session || local.files.length === 0) {
         if (!payload.historyOnly) {
-          const readiness = deps.downloadReadiness(job, options.userInitiatedDownload);
-          if (readiness === 'source_wait') {
-            const assessment = sourceWaitAssessment(local.status, previous);
-            return { changed: update(assessment), assessment };
-          }
-          if (readiness === 'eligible' && !options.allowAutomatic) {
-            const assessment: RecoveryAssessment = { kind: 'recovery_evidence_wait', checkedAt: deps.now(),
-              nextCheckAt: deps.now() + RECOVERY_AUTOMATION_INTERVAL_MS, localStatus: local.status, remoteStatus: 'unknown',
-              summary: '旧任务缺少完整传输记录；后台将尝试独立下载恢复，原文件继续保留。' };
-            return { changed: update(assessment), assessment };
-          }
-          if (readiness === 'exhausted' || readiness === 'account_required') {
-            const assessment: RecoveryAssessment = { kind: readiness === 'exhausted' ? 'download_retry_exhausted' : 'download_account_required',
-              checkedAt: deps.now(), localStatus: local.status, remoteStatus: 'unknown',
-              summary: readiness === 'exhausted' ? `自动下载恢复额度已用完（上限 ${AUTOMATIC_RECOVERY_REDOWNLOAD_LIMIT} 次），请检查失败原因后再重试。`
-                : '当前没有可用的下载账号，任务与文件保留，需恢复账号授权后再继续。' };
-            return { changed: update(assessment), assessment };
-          }
-          if (readiness === 'eligible' && options.allowAutomatic) {
-            const protectedEvidence = await deps.preserveForReprobe(job);
-            if (protectedEvidence.kind === 'stale' || protectedEvidence.kind === 'blocked') return { changed: false, stale: true };
-            job = protectedEvidence.job;
-            if (!current()) return { changed: false, stale: true };
-            if (deps.queueFreshDownloadForRecovery(job, local.status, options.userInitiatedDownload === true)) return { changed: true, resolved: true, redownloaded: true };
-          }
+          const result = await recoverDownload(job, local.status, previous);
+          if (result) return result;
+          if (!current()) return {changed: false, stale: true};
         }
         const kind = local.status === "missing" ? "local_file_missing" : (local.status === "changed" ? "local_file_changed" : "manual_review");
         const assessment: RecoveryAssessment = {
@@ -390,7 +331,8 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
         return { changed: true, assessment };
       }
 
-      if (results.every((item) => item.status === "verified")) {
+      const group = assessRemoteGroup(results);
+      if (group.complete) {
         const confirmed: UploadFileContent[] = [];
         let contentMismatch = false;
         try {
@@ -431,27 +373,13 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
         return { changed: true, assessment };
       }
 
-      const unknownCount = results.filter((item) => item.status === "unknown").length;
-      if (unknownCount > 0) {
-        const unknown = results.filter(item => item.status === 'unknown');
-        const primary = unknown.find(item => item.failure?.category === 'permission')
-          ?? unknown.find(item => item.failure?.category === 'unsupported')
-          ?? unknown.find(item => item.failure) ?? unknown[0];
+      if (group.primary) {
+        const primary = group.primary;
         const firstFailure = primary.failure;
         const failureCategory = firstFailure?.category || "unknown";
-        const kindByFailure: Partial<Record<RemoteFailureCategory, RecoveryAssessment["kind"]>> = {
-          transient: "remote_connection",
-          permission: "remote_permission",
-          unsupported: "remote_unsupported",
-          conflict: "remote_unknown",
-          not_found: "remote_unknown",
-          unknown: "remote_unknown",
-        };
-        const candidateSafe = local.status === "available"
-          && results.every((item) => item.parentStatus === "visible")
-          && !["transient", "permission"].includes(failureCategory);
+        const candidateSafe = local.status === 'available' && group.candidateSafe;
         const assessment: RecoveryAssessment = {
-          kind: kindByFailure[failureCategory] || "remote_unknown",
+          kind: group.kind,
           checkedAt: deps.now(),
           nextCheckAt: failureCategory === "transient" ? deps.now() + RECOVERY_AUTOMATION_INTERVAL_MS : undefined,
           localStatus: local.status,
@@ -470,10 +398,8 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
         return { changed: true, assessment };
       }
 
-      const mismatch = results.find((item) => item.status === "mismatch");
-      const verifiedCount = results.filter((item) => item.status === "verified").length;
-      const missingCount = results.filter((item) => item.status === "missing").length;
-      if (mismatch || (verifiedCount > 0 && missingCount > 0)) {
+      const mismatch = group.mismatch;
+      if (mismatch || group.partial) {
         const ownedPartial = !mismatch && results.every(item => item.status === 'missing' || Boolean(item.file.putAcceptedAt));
         const attempted = results.find(item => item.status === 'missing' && item.file.attempts > 0);
         const acceptedButMissing = results.some(item => item.status === 'missing' && item.file.putAcceptedAt);
@@ -514,15 +440,11 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
         return { changed: true, assessment };
       }
 
-      if (results.every((item) => item.status === "missing")) {
+      if (group.allMissing) {
         if (["missing", "changed"].includes(local.status)) {
-          if (deps.downloadReadiness(job, options.userInitiatedDownload) === 'source_wait') {
-            const assessment = sourceWaitAssessment(local.status, previous);
-            return { changed: update(assessment), assessment };
-          }
-          if (options.allowAutomatic && deps.queueFreshDownloadForRecovery(job, local.status, options.userInitiatedDownload === true)) {
-            return { changed: true, resolved: true, redownloaded: true };
-          }
+          const result = await recoverDownload(job, local.status, previous, true);
+          if (result) return result;
+          if (!current()) return {changed: false, stale: true};
           const assessment: RecoveryAssessment = {
             kind: local.status === "missing" ? "local_file_missing" : "local_file_changed",
             checkedAt: deps.now(),
@@ -539,14 +461,15 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
           && results.every((item) => item.status === "missing" && item.parentStatus === "visible");
         const uploadAttempts = Math.max(...local.files.map((file) => Number(file.attempts || 0)), 0);
         const cause = readCause(payload.failureCause);
-        if ((legacyQuota || payload.quotaReviewDue) && parentVisible && local.status === 'available'
-          && local.files.every(f=>!f.putAcceptedAt && !['verified','awaiting_remote'].includes(f.status))) {
+        const review = parentVisible && local.status === 'available' ? missingUploadReview(
+          Boolean(legacyQuota || payload.quotaReviewDue), Boolean(cause && needsUploadRepair(cause) && cause !== 'size'), local.files
+        ) : undefined;
+        if (review === 'quota') {
           const assessment: RecoveryAssessment = {kind:'manual_review',checkedAt:deps.now(),localStatus:'available',
             remoteStatus:'missing',summary:'上次上传触发了每日限额，远端文件仍缺失，请确认后续传。'};
           return {changed:update(assessment),assessment};
         }
-        if (cause && needsUploadRepair(cause) && cause !== 'size'
-          && local.status === 'available' && parentVisible && local.files.every(file => !file.putAcceptedAt && file.status !== 'verified' && file.status !== 'awaiting_remote')) {
+        if (review === 'repair' && cause) {
           // A readable directory cannot establish that writes are working again.
           const assessment: RecoveryAssessment = {
             kind:'manual_review', checkedAt:deps.now(), localStatus:local.status,

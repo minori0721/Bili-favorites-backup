@@ -5,7 +5,10 @@ import { performance } from "node:perf_hooks";
 import { StateDatabase } from "../database.js";
 import { PersistentJobStore } from "../job-store.js";
 
-const recordCount = 100_000;
+const profiles = new Map([[1000, 100], [10000, 1000], [50000, 5000], [100000, 10000]]);
+const recordCount = Number(process.argv[2] ?? 100_000);
+const taskCount = profiles.get(recordCount);
+if (!taskCount) throw new Error('Expected 1000, 10000, 50000 or 100000 records');
 const iterations = 100;
 const runtime = fs.mkdtempSync(path.join(os.tmpdir(), "bfb-state-benchmark-"));
 const dbPath = path.join(runtime, "benchmark.sqlite");
@@ -37,11 +40,25 @@ try {
   })();
   const jobs = new PersistentJobStore(database);
   database.db.transaction(() => {
-    for (let index = 0; index < 1_000; index += 1) {
-      jobs.enqueue({ kind: "download", dedupeKey: `download:benchmark:${index}`, bvid: `BVBENCH${index}`, priority: 40 });
+    for (let index = 0; index < taskCount; index += 1) {
+      jobs.enqueue({ kind: "download", userId: "benchmark", mediaId: 1, dedupeKey: `download:benchmark:${index}`, bvid: `BVBENCH${index}`, priority: 40 });
     }
   })();
 
+  const target = 'BVBENCH' + (taskCount - 1);
+  function sample(check: () => boolean) {
+    const samples: number[] = [];
+    for (let i = 0; i < 13; i++) {
+      const t = performance.now();
+      if (check()) throw new Error('Pending task incorrectly reported as running');
+      if (i >= 2) samples.push(performance.now() - t);
+    }
+    return Number(samples.sort((a,b) => a-b)[5].toFixed(4));
+  }
+  const seedMs = Math.round(performance.now() - insertStarted);
+  const scanMs = sample(() => jobs.list(['download'], 100_000).some(job =>
+    job.bvid === target && (job.status === 'running' || job.status === 'leased')));
+  const existsMs = sample(() => jobs.sourceTransferRunning(['download'], 'benchmark', 1, target));
   const heapBefore = process.memoryUsage().heapUsed;
   const queryStarted = performance.now();
   for (let index = 0; index < iterations; index += 1) {
@@ -57,7 +74,9 @@ try {
   console.log(JSON.stringify({
     records: recordCount,
     iterations,
-    insertDurationMs: Math.round(performance.now() - insertStarted - queryDurationMs),
+    insertDurationMs: seedMs, taskCount, scanMs, existsMs,
+    peakRssMiB: Number((process.resourceUsage().maxRSS / 1024).toFixed(2)),
+    cpuMs: Math.round((process.cpuUsage().user + process.cpuUsage().system) / 1000),
     queryDurationMs: Math.round(queryDurationMs),
     averageIterationMs: Number((queryDurationMs / iterations).toFixed(2)),
     heapDeltaMiB: Number(((heapAfter - heapBefore) / 1024 / 1024).toFixed(2)),
