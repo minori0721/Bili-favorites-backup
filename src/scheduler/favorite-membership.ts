@@ -1,13 +1,13 @@
-import { BiliResponseFormatError, favoriteIdsPageSize, type FavoriteItemsPage } from '../bili.js';
+import { BiliResponseFormatError, favoriteIdsPageSize, type FavoriteGapReason, type FavoriteItemsPage } from '../bili.js';
 
 // One scan only. Never use an earlier scan's IDs as evidence of removal.
 export function createFavoriteMembership(
     listIds: (page: number) => Promise<string[]>,
-    confirmHidden: (bvid: string) => Promise<void>,
+    confirmHidden: (bvid: string) => Promise<FavoriteGapReason>,
     expectedTotal?: number,
 ) {
     const seen = new Set<string>();
-    const hidden = new Set<string>();
+    const hidden = new Map<string, FavoriteGapReason>();
     const chunks = new Map<number, string[]>();
     let total = expectedTotal;
     let started = false;
@@ -48,8 +48,7 @@ export function createFavoriteMembership(
             if (cursor !== result.items.length) throw new BiliResponseFormatError('favorite.ids.order');
             if (slice.some(id => seen.has(id))) throw new BiliResponseFormatError('favorite.pagination.duplicate');
             for (const bvid of gaps) {
-                await confirmHidden(bvid);
-                hidden.add(bvid);
+                hidden.set(bvid, await confirmHidden(bvid));
             }
         }
         for (const { bvid } of items) {

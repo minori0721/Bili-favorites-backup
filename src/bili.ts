@@ -200,13 +200,25 @@ export async function listFavoriteIdsPage(cookie: BiliCookie, mediaId: number, p
   return decodeFavoriteIdsPage(await requestBiliJson(cookie, 'https://api.bilibili.com/x/v3/fav/resource/ids?' + params));
 }
 
-export async function confirmUploaderOnly(cookie: BiliCookie, bvid: string) {
+export async function confirmFavoriteGap(cookie: BiliCookie, bvid: string) {
   const response = await requestBiliResponse(cookie, 'https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid));
-  requireUploaderOnly(response);
+  return decodeFavoriteGapReason(response);
 }
 
-export function requireUploaderOnly(response: unknown) {
-  if (record(record(response).data).code === 62012) return;
+export type FavoriteGapReason = "uploader_only" | "api_not_found";
+
+// Only the view API business code explains a gap in a validated ID list.
+// A transport failure (including HTTP 404) is never membership evidence.
+export function decodeFavoriteGapReason(response: unknown): FavoriteGapReason {
+  const body = record(response);
+  const {code, message} = record(body.data);
+  const status = Number(body.status ?? body.statusCode ?? 200);
+  if (isRiskOrLoginStatus(status) || isRiskOrLoginApiError(Number(code), String(message || ""))) {
+    throw new BiliRiskOrLoginError("Bili API access denied during favorite gap check");
+  }
+  if (status !== 200) throw new BiliResponseFormatError("favorite.view.status");
+  if (code === 62012) return "uploader_only";
+  if (code === -404) return "api_not_found";
   decodeBiliEnvelope(response, 'favorite.view');
   throw new BiliResponseFormatError('favorite.pagination.unexplained_gap');
 }

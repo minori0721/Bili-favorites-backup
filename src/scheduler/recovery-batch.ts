@@ -11,7 +11,7 @@ import type { RecoveryIssueActionId } from '../recovery-policy.js';
 import type { RecoveryIssue } from './recovery-contracts.js';
 import type { RecoveryActionResult } from './recovery-action-contracts.js';
 import type { RecoveryLockAccess } from './recovery-work.js';
-import { unchangedUploadSnapshot } from './partial-upload-resume.js';
+import { sameTransfer, verifyUploadSnapshot } from './partial-upload-resume.js';
 import { inspectRecoveryLocalFiles } from './recovery-local-files.js';
 
 interface Dependencies {
@@ -46,11 +46,9 @@ async function inspectAndResume(deps: Dependencies, job: PersistentJobRecord) {
     const config = deps.config();
     const current = () => deps.current() && storageIdentity(deps.config()) === storageIdentity(config)
       && JSON.stringify(deps.jobs.findById(job.id)) === JSON.stringify(job);
-    const {assessment,progress} = await inspectCandidate(job,deps.sessions,config,deps.inspect,Date.now(),current);
+    const {assessment,progress,stillValid} = await inspectCandidate(job,deps.sessions,config,deps.inspect,Date.now(),current);
     if (!progress || !current() || !deps.eligible(job) || assessment.candidateReview !== p.recoveryAssessment.candidateReview) return false;
-    const session = deps.sessions.get(String(p.sessionId));
-    if (!session || session.generation !== p.sessionGeneration || ['completed','superseded'].includes(session.phase)
-      || !unchangedUploadSnapshot(session,deps.sessions.listFiles(session.id,session.generation))) return false;
+    if (!stillValid?.()) return false;
     return !!deps.jobs.wakeManualJob(job.id,{candidateProgress:progress, quotaReviewDue:undefined, awaitingManualRecovery:false,
       failureStorage:storageIdentity(config), resumeOnly:false,allowReupload:false,reuploadAuthorizedFiles:[],
       recoveryAssessment:undefined,recoveryEvidenceChecked:false,verifiedPages:progress.files.length,
@@ -64,7 +62,9 @@ async function inspectAndResume(deps: Dependencies, job: PersistentJobRecord) {
   if (local.status !== 'available' || !session || session.historyOnly || ['completed','superseded'].includes(session.phase)
     || session.generation !== p.sessionGeneration || session.bvid !== job.bvid || session.userId !== job.userId
     || session.mediaId !== job.mediaId || session.remotePath !== p.remotePath || session.localDir !== p.localDir
-    || !Array.isArray(p.files) || p.files.length !== files.length || !unchangedUploadSnapshot(session,files)) return false;
+    || !Array.isArray(p.files) || p.files.length !== files.length) return false;
+  const snapshot = await verifyUploadSnapshot(job, session, files, deps.current);
+  if (!snapshot || !sameTransfer(deps.sessions, session, files)) return false;
   const selected = new Set(p.files);
   const missing: string[] = [];
   for (const file of files) {
@@ -79,10 +79,7 @@ async function inspectAndResume(deps: Dependencies, job: PersistentJobRecord) {
   const live = deps.jobs.findById(job.id);
   if (!missing.length || !deps.current() || !live || JSON.stringify(live) !== JSON.stringify(job)
     || !deps.eligible(live) || storageIdentity(deps.config()) !== p.failureStorage
-    || deps.sessions.get(session.id)?.generation !== session.generation
-    || deps.sessions.get(session.id)?.phase !== session.phase
-    || JSON.stringify(deps.sessions.listFiles(session.id,session.generation)) !== JSON.stringify(files)
-    || !unchangedUploadSnapshot(session,files)) return false;
+    || !sameTransfer(deps.sessions, session, files) || !snapshot.current()) return false;
   return !!deps.jobs.wakeManualJob(job.id,{awaitingManualRecovery:false, quotaReviewDue:undefined, exhaustedNormalUpload:undefined,
     recoveryAssessment:undefined, resumeOnly:true, allowReupload:false, reuploadAuthorizedFiles:missing});
 }

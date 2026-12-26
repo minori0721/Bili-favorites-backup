@@ -6,12 +6,13 @@ import type { AppConfig } from '../config.js';
 import type { inspectRemoteFileSize } from '../uploader.js';
 import type { TransferSessionRepository } from '../repositories/transfer-sessions.js';
 import { inspectRecoveryLocalFiles } from './recovery-local-files.js';
-import { unchangedUploadSnapshot } from './partial-upload-resume.js';
+import { sameTransfer, verifyUploadSnapshot } from './partial-upload-resume.js';
 import type { RecoveryAssessment } from './recovery-contracts.js';
 
 interface Review {
   assessment: RecoveryAssessment;
   progress?: CandidateProgress;
+  stillValid?: () => boolean;
 }
 
 export async function inspectCandidate(job: PersistentJobRecord, sessions: Pick<TransferSessionRepository,'get'|'listFiles'>,
@@ -76,10 +77,12 @@ export async function inspectCandidate(job: PersistentJobRecord, sessions: Pick<
   const count = visible.files.length;
   const summary = '候选目录中有 '+count+'/'+files.length+' 个同名且大小一致的文件，'+
     (missing ? '还缺 '+(files.length-count)+' 个。' : '可以继续完成整组验证。');
-  if (local.status !== 'available' || !unchangedUploadSnapshot(session,files)) {
-    return blocked(summary+' 本地文件或下载清单已变化，未授权续传。',{verifiedPages:count});
+  const snapshot = local.status === 'available' && await verifyUploadSnapshot(job, session, files, current);
+  if (!snapshot || !sameTransfer(sessions, session, files)) {
+    return blocked(summary+' 无法确认本地文件与下载清单一致，未授权续传。',{verifiedPages:count});
   }
   return {assessment:{...base,remoteStatus:missing ? count?'mixed':'missing' : 'verified',verifiedPages:count,
-    fileName:missing,candidateReview:fingerprint(visible),unprovenPages:unproven,
-    summary:summary+(unproven ? ' 其中 '+unproven+' 个缺少上传回执，请确认来源后再继续。':'')},progress:visible};
+    fileName:missing,candidateReview:fingerprint(visible, snapshot.manifestId, snapshot.outputs),unprovenPages:unproven,
+    summary:summary+(unproven ? ' 其中 '+unproven+' 个缺少上传回执，请确认来源后再继续。':'')},progress:visible,
+    stillValid: () => snapshot.current() && sameTransfer(sessions, session, files)};
 }

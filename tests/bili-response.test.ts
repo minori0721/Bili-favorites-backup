@@ -6,7 +6,7 @@ import {
   decodeBiliEnvelope,
   decodeFavoriteItemsPage,
   decodeFavoriteIdsPage,
-  requireUploaderOnly,
+  decodeFavoriteGapReason,
   BiliRiskOrLoginError,
   decodeOnlineContentPage,
   normalizeFavoriteFolderListResponse,
@@ -123,10 +123,15 @@ test('online decoders validate consumed nested objects without rejecting unrelat
 });
 
 test('favorite ID evidence must be a video list and empty continuations require reconciliation', () => {
-  requireUploaderOnly({ data: { code: 62012 } });
-  assert.throws(() => requireUploaderOnly({ data: { code: -412 } }), BiliRiskOrLoginError);
-  for (const code of [0, -404, 62004, '62012', undefined]) {
-    assert.throws(() => requireUploaderOnly({ data: { code, data: {} } }));
+  assert.equal(decodeFavoriteGapReason({ data: { code: 62012 } }), 'uploader_only');
+  assert.equal(decodeFavoriteGapReason({ data: { code: -404 } }), 'api_not_found');
+  assert.throws(() => decodeFavoriteGapReason({status:404, data:'Not Found'}));
+  assert.throws(() => decodeFavoriteGapReason({status:404, data:{code:-404}}));
+  assert.throws(() => decodeFavoriteGapReason({status:412, data:{code:-404}}), BiliRiskOrLoginError);
+  assert.throws(() => decodeFavoriteGapReason({data:{code:-404,message:'请先登录'}}), BiliRiskOrLoginError);
+  assert.throws(() => decodeFavoriteGapReason({ data: { code: -412 } }), BiliRiskOrLoginError);
+  for (const code of [0, 404, '-404', 62004, '62012', undefined]) {
+    assert.throws(() => decodeFavoriteGapReason({ data: { code, data: {} } }));
   }
   const video = { type: 2, bvid: 'BV1234567890' };
   assert.deepEqual(decodeFavoriteIdsPage([video]), [video.bvid]);

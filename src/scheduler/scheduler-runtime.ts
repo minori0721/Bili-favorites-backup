@@ -12,7 +12,7 @@ import { createTransferQueues, queueHighWater, type QueueFactory } from './trans
 import crypto from "node:crypto";
 import {
 getVideoPageSnapshot,
-listFavoriteItemsPage, listFavoriteIdsPage, confirmUploaderOnly,
+listFavoriteItemsPage, listFavoriteIdsPage, confirmFavoriteGap,
 resolveSelfVisibleFavoriteItem,
 type VideoPageSnapshotResult,
 type VideoPageSnapshotOptions
@@ -455,7 +455,7 @@ export class SchedulerRuntime implements SchedulerControl {
       generation: () => this.runtime.generation,
       canRun: () => this.runtime.accepting && !this.maintenance.isAnyLocked(),
       listIds: this.biliContent ? this.biliContent.listIds : listFavoriteIdsPage,
-      confirmHidden: this.biliContent ? this.biliContent.confirmHidden : confirmUploaderOnly,
+      confirmHidden: this.biliContent ? this.biliContent.confirmHidden : confirmFavoriteGap,
       listPage: this.biliContent?.listPage || listFavoriteItemsPage,
       refreshAccount: dependencies.refreshAccount ?? (() => Promise.reject(new Error('Account refresh service is unavailable'))),
       resolveSelfVisible: this.biliContent?.selfVisible || resolveSelfVisibleFavoriteItem,

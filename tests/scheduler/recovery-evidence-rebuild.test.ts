@@ -1,3 +1,6 @@
+import { closeSync, openSync, writeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { verifyUploadSnapshot } from '../../src/scheduler/partial-upload-resume.js';
 import { storageIdentity } from '../../src/failure-diagnosis.js';
 import { runRecoveryBatch } from '../../src/scheduler/recovery-batch.js';
 import { diagnosedUpload } from '../../src/scheduler/diagnosed-recovery.js';
@@ -516,7 +519,7 @@ test('remote write rejection keeps scheduled read-only checks and finalizes when
   } finally { await f.close(); }
 });
 
-for (const scenario of ['new', 'failed', 'exhausted', 'manual', 'changed', 'parent', 'permission'] as const)
+for (const scenario of ['new', 'failed', 'exhausted', 'manual', 'changed', 'parent', 'permission', 'attributes', 'same-size-edit'] as const)
 test(`owned partial upload checks missing page: ${scenario}`, async t => {
   const attempts = scenario === 'new' ? 0 : scenario === 'exhausted' ? 6 : 3;
   const f = await fixture();
@@ -530,7 +533,9 @@ test(`owned partial upload checks missing page: ${scenario}`, async t => {
     t.mock.method(Date, 'now', () => observedAt + 1);
     f.manifest.outputs[0].verifiedAt = observed;
     f.manifest.pages.push({ index: 2, cid: 22, title: 'P2', duration: 1 });
-    f.manifest.outputs.push({ ...f.manifest.outputs[0], cid: 22, pageIndex: 2, relativePath: 'p2.mp4', size: 6 }); f.writeManifest();
+    f.manifest.outputs.push({ ...f.manifest.outputs[0], cid: 22, pageIndex: 2, relativePath: 'p2.mp4', size: 6,
+      quickHash: sample(Buffer.from('second')) });
+    f.writeManifest();
     const session = f.transfer('partial-resume', true);
     f.sessions.ensureFile(session.id, { relativePath: 'p2.mp4', name: 'p2.mp4', expectedSize: 6 }, session.generation);
     const job = f.enqueue('partial-resume', { sessionId: session.id, sessionGeneration: session.generation, files: ['v.mp4', 'p2.mp4'] });
@@ -553,10 +558,16 @@ test(`owned partial upload checks missing page: ${scenario}`, async t => {
         assert.equal(f.control.dispatches, 0);
       }
       if (scenario === 'changed') await fs.writeFile(path.join(f.directory, 'p2.mp4'), 'longer replacement');
+      if (scenario === 'attributes' || scenario === 'same-size-edit') {
+        const file = path.join(f.directory, 'p2.mp4');
+        if (scenario === 'same-size-edit') await fs.writeFile(file, 'secOnd');
+        await fs.utimes(file, stats[1].atime, stats[1].mtime);
+        assert.ok((await fs.stat(file)).ctimeMs > observedAt);
+      }
       f.control.now = 1000 + 31 * 60_000;
     }
     const result = await service.assess(job.id, { allowAutomatic: true });
-    if (scenario !== 'new' && scenario !== 'failed') {
+    if (scenario !== 'new' && scenario !== 'failed' && scenario !== 'attributes') {
       assert.equal(result.resumed, undefined);
       assert.equal(f.control.dispatches, 0);
       return;
@@ -651,7 +662,10 @@ test('legacy 4/12/16 quota failure only reviews candidate path and binds confirm
     const stats = await Promise.all(names.map(n=>fs.stat(path.join(f.directory,n))));
     const at = Math.ceil(Math.max(Date.now(),...stats.flatMap(s=>[s.mtimeMs,s.ctimeMs])));
     t.mock.method(Date,'now',()=>at+1);
-    for (const output of f.manifest.outputs) output.verifiedAt=new Date(at).toISOString();
+    for (const output of f.manifest.outputs) {
+      output.verifiedAt=new Date(at).toISOString();
+      output.quickHash=sample(Buffer.from('media'));
+    }
     f.writeManifest();
     const session = f.transfer('legacy-candidate',true);
     for (const [i,name] of names.entries()) if (i) {
@@ -659,7 +673,11 @@ test('legacy 4/12/16 quota failure only reviews candidate path and binds confirm
       if(i<4) f.sessions.updateFile(session.id,name,{putAcceptedAt:100,status:'verified'},session.generation);
     }
     const dir = '/archive/_conflicts/upload-legacy';
+    const known=f.sessions.listFiles(session.id,session.generation).filter(x=>names.slice(0,5).includes(x.relativePath));
     const job = f.enqueue('legacy-candidate',{sessionId:session.id,sessionGeneration:session.generation,files:names,
+      uploadContentProof:{sessionId:session.id,generation:session.generation,files:known.map(file=>({
+        relativePath:file.relativePath,finalPath:file.finalPath,size:5,md5:createHash('md5').update('media').digest('hex'),
+      }))},
       conflictCandidateOnly:true,conflictCandidateId:'upload-legacy',conflictCandidateRemotePath:dir,
       resumeOnly:true,remoteErrorCode:'UserDayFlowOverLimited',recoveryEvidenceChecked:true,
       recoveryAssessment:{kind:'partial_remote_state',checkedAt:100,remoteStatus:'mixed',localStatus:'available',candidateEligible:true}});
@@ -692,11 +710,27 @@ test('legacy 4/12/16 quota failure only reviews candidate path and binds confirm
     const run=()=>runRecoveryBatch({jobs:f.jobs,sessions:f.sessions,locks:f.work.locks,config:()=>testConfig(),
       issues,current:()=>true,eligible:()=>true,inspect,dispatch:()=>{f.control.dispatches++;},
       recheck:async()=>assert.fail()},issue.id,'resume_missing',[issue]);
+    // The next review sees new ctimes for all 16 files, as after a permission change.
+    assert.equal(live.payload.resumeBaseline, undefined);
+    await new Promise(resolve=>setTimeout(resolve,20));
+    const originalTime=new Date(at-10_000);
+    for (const name of names) await fs.utimes(path.join(f.directory,name),originalTime,originalTime);
+    const last=path.join(f.directory,names[15]);
+    assert.ok((await fs.stat(last)).ctimeMs>at);
     count=13;
     const changed=await run();
     assert.ok(!changed.ok && changed.status===409 && changed.message.includes("重新检查候选目录"));
     assert.equal(f.jobs.findById(job.id)?.status,'manual_wait');
     count=12;
+    // P16 was never uploaded. A same-length edit must block the entire group.
+    await fs.writeFile(last,'medXa');
+    await fs.utimes(last,originalTime,originalTime);
+    const modified=await run();
+    assert.ok(!modified.ok && modified.status===409);
+    assert.equal(f.control.dispatches,0);
+    assert.equal(f.jobs.findById(job.id)?.status,'manual_wait');
+    await fs.writeFile(last,'media');
+    await fs.utimes(last,originalTime,originalTime);
     const ok=await run();
     assert.ok(ok.ok && ok.processed===1);
     const queued=f.jobs.findById(job.id)!;
@@ -757,4 +791,175 @@ for (const candidate of [false,true]) {
       } finally {await f.close();}
     });
   }
+}
+
+const MiB = 1024 * 1024;
+function sample(bytes: Buffer) {
+  return createHash('sha256').update(String(bytes.length)).update(bytes.subarray(0,MiB))
+    .update(bytes.subarray(Math.max(0,bytes.length-MiB))).digest('hex');
+}
+
+for (const mode of ['unchanged','same-size-middle','missing-proof','wrong-generation','wrong-path','mtime',
+  'truncated','cancelled','modified-during-read','small','small-modified','boundary','over-boundary','different-session','head','tail','no-sample','bad-sample','edited-mtime','bad-md5','shortened','sample-cancel']) {
+  test('ctime fallback checks historical evidence: '+mode,async () => {
+    const f=await fixture();
+    try {
+      const bytes=Buffer.alloc(mode.startsWith('small') ? 73 : mode==='boundary' ? 2*MiB
+        : mode==='over-boundary' ? 2*MiB+1 : 3*MiB, 0x46);
+      const target=path.join(f.directory,'v.mp4');
+      const verified=Date.now()-60_000;
+      const output=f.manifest.outputs[0];
+      output.size=bytes.length;
+      output.quickHash=mode==='no-sample'?'':mode==='bad-sample'?'x'.repeat(64):sample(bytes);
+      output.verifiedAt=new Date(verified).toISOString();
+      f.writeManifest();
+      const session=f.sessions.ensure({dedupeKey:mode,bvid,userId:'u',mediaId:1,localDir:f.directory,remotePath:'/archive'});
+      f.sessions.ensureFile(session.id,{relativePath:'v.mp4',name:'v.mp4',expectedSize:bytes.length},session.generation);
+      const files=f.sessions.listFiles(session.id,session.generation);
+      const proof={sessionId:session.id,generation:session.generation+Number(mode==='wrong-generation'),
+        files:[{relativePath:'v.mp4',finalPath:mode==='wrong-path'?'/other/v.mp4':files[0].finalPath,
+          size:bytes.length,md5:createHash('md5').update(bytes).digest('hex')}]};
+      if (mode==='bad-md5') proof.files[0].md5='0'.repeat(32);
+      const noProof=['missing-proof','head','tail','no-sample','bad-sample','edited-mtime','shortened','sample-cancel'].includes(mode);
+      const job=f.enqueue(mode,{sessionId:session.id,sessionGeneration:session.generation,
+        uploadContentProof:noProof||bytes.length<=2*MiB+1?undefined:proof});
+      if(mode==='head') bytes[0]^=1;
+      if(mode==='tail') bytes[bytes.length-1]^=1;
+      if(mode==='edited-mtime') bytes[MiB+1]^=1;
+      if(mode==='same-size-middle'||mode==='small-modified'||mode==='over-boundary') {
+        bytes[Math.floor(bytes.length/2)] ^= 1;
+        if(!mode.startsWith('small')) assert.equal(sample(bytes),output.quickHash);
+      }
+      await fs.writeFile(target,mode==='truncated'||mode==='shortened'?bytes.subarray(1):bytes);
+      const date=new Date(mode==='mtime'||mode==='edited-mtime'?verified+5000:verified-5000);
+      await fs.utimes(target,date,date);
+      assert.ok((await fs.stat(target)).ctimeMs>verified);
+      if(mode==='different-session') job.payload.sessionId='other';
+      let calls=0;
+      const result=await verifyUploadSnapshot(job,session,files,()=>{
+        calls++;
+        if(mode==='modified-during-read' && calls===2) {
+          const fd=openSync(target,'r+');
+          try { writeSync(fd,Buffer.from([0]),0,1,bytes.length-1); } finally { closeSync(fd); }
+        }
+        return !['cancelled','sample-cancel'].includes(mode)||calls<2;
+      });
+      // At 2 MiB + 1 the single middle byte is outside both samples.
+      // With a restored mtime and no full digest, that edit is undetectable.
+      assert.equal(!!result,['unchanged','small','boundary','missing-proof','over-boundary'].includes(mode));
+      if(result) {
+        await fs.writeFile(target,'other');
+        assert.equal(result.current(),false);
+      }
+    } finally { await f.close(); }
+  });
+}
+
+for (const mode of ['metadata','middle','manifest','stale','already-changed']) {
+  test('candidate recovery checks local evidence and review revisions: '+mode,async t=>{
+    const f=await fixture();
+    try {
+      const name='v.mp4';
+      const target=path.join(f.directory,name);
+      const bytes=Buffer.alloc(3*MiB,0x61);
+      await fs.writeFile(target,bytes);
+      const past=new Date(Date.now()-120_000);
+      await fs.utimes(target,past,past);
+      const stat=await fs.stat(target);
+      const at=Math.ceil(stat.ctimeMs)-(mode==='already-changed'?5000:0);
+      t.mock.method(Date,'now',()=>at+10);
+      const output=f.manifest.outputs[0];
+      output.size=bytes.length;
+      output.quickHash=sample(bytes);
+      output.verifiedAt=new Date(at).toISOString();
+      f.writeManifest();
+      const session=f.sessions.ensure({dedupeKey:mode,bvid,userId:'u',mediaId:1,localDir:f.directory,remotePath:'/archive'});
+      f.sessions.ensureFile(session.id,{relativePath:name,name,expectedSize:bytes.length},session.generation);
+      const job=f.enqueue(mode,{sessionId:session.id,sessionGeneration:session.generation,files:[name],
+        uploadContentProof:mode==='middle'?{sessionId:session.id,generation:session.generation,
+          files:[{relativePath:name,finalPath:f.sessions.listFiles(session.id,session.generation)[0].finalPath,
+            size:bytes.length,md5:createHash('md5').update(bytes).digest('hex')}]}:undefined,
+        conflictCandidateOnly:true,conflictCandidateId:'upload-legacy',conflictCandidateRemotePath:'/archive/_conflicts/upload-legacy',
+        remoteErrorCode:'UserDayFlowOverLimited',resumeOnly:true});
+      const inspect=async()=>({status:'missing' as const,parentStatus:'visible' as const});
+      const service=f.assessment(inspect);
+      const first=await service.assess(job.id,{force:true});
+      assert.ok(first.assessment?.candidateReview);
+      assert.equal(f.jobs.findById(job.id)!.payload.resumeBaseline,undefined);
+      if(mode==='middle'){
+        bytes[MiB+100]^=1;
+        assert.equal(sample(bytes),output.quickHash);
+        await fs.writeFile(target,bytes);
+      }
+      // A metadata-only update leaves the original file contents and mtime intact.
+      await new Promise(resolve=>setTimeout(resolve,20));
+      await fs.utimes(target,past,past);
+      assert.ok((await fs.stat(target)).ctimeMs>at);
+      const second=await service.assess(job.id,{force:true});
+      assert.equal(!!second.assessment?.candidateReview,mode!=='middle');
+      if(mode==='manifest'){
+        f.manifest.sessionId='other';
+        f.writeManifest();
+      }
+      if(!second.assessment?.candidateReview) return;
+      const issues=()=>[diagnosedUpload(f.jobs.findById(job.id)!,{
+        id:'upload.'+job.id,kind:'partial_remote_state',severity:'warning',title:'',summary:'',occurredAt:at,
+        protectedFacts:[],disposition:'action_required',availableActions:[recoveryActions.recheck()],
+        remoteErrorCode:'UserDayFlowOverLimited',safeDiagnostic:'{}',
+      },storageIdentity(testConfig()))];
+      const issue=issues()[0];
+      const result=await runRecoveryBatch({jobs:f.jobs,sessions:f.sessions,locks:f.work.locks,
+        config:()=>testConfig(),issues,current:()=>true,eligible:()=>true,dispatch:()=>{f.control.dispatches++;},
+        inspect:async()=>{
+          if(mode==='stale') f.sessions.updateFile(session.id,name,{attempts:3},session.generation);
+          return inspect();
+        },recheck:async()=>assert.fail()},issue.id,'resume_missing',[issue]);
+      const resumed=mode==='metadata'||mode==='already-changed';
+      assert.equal(result.ok,resumed);
+      assert.equal(f.control.dispatches,Number(resumed));
+      assert.equal(f.jobs.findById(job.id)?.status,resumed?'pending':'manual_wait');
+    } finally { await f.close(); }
+  });
+}
+
+for (const fault of ['metadata','changed-after-read','same-size-replacement','late-job','no-receipt']) {
+  test('ordinary resume rechecks the complete snapshot before waking a job: '+fault,async()=>{
+    const f=await fixture();
+    try {
+      const target=path.join(f.directory,'v.mp4');
+      const past=new Date(Date.now()-120_000);
+      await fs.utimes(target,past,past);
+      f.manifest.outputs[0].verifiedAt=new Date(Date.now()-60_000).toISOString();
+      f.writeManifest();
+      const session=f.transfer('ordinary');
+      const file=f.sessions.listFiles(session.id,session.generation)[0];
+      const scope=storageIdentity(testConfig());
+      const job=f.enqueue('ordinary',{sessionId:session.id,sessionGeneration:session.generation,
+        failureStorage:scope,failureCause:'capacity',uploadContentProof:fault==='no-receipt'?undefined:{
+          sessionId:session.id,generation:session.generation,files:[{relativePath:file.relativePath,
+            finalPath:file.finalPath,size:5,md5:createHash('md5').update('media').digest('hex')}] }});
+      const issues=()=>[diagnosedUpload(job,{
+        id:'upload.'+job.id,kind:'manual_review',severity:'warning',title:'',summary:'',occurredAt:100,
+        protectedFacts:[],disposition:'action_required',availableActions:[recoveryActions.recheck()],safeDiagnostic:'{}',
+      },scope)];
+      const issue=issues()[0];
+      const result=await runRecoveryBatch({jobs:f.jobs,sessions:f.sessions,locks:f.work.locks,
+        config:()=>testConfig(),issues,current:()=>true,eligible:()=>true,dispatch:()=>{f.control.dispatches++;},
+        inspect:async()=>{
+          if(fault==='changed-after-read'||fault==='same-size-replacement'){
+            if(fault==='same-size-replacement') await fs.rename(target,path.join(f.directory,'old.mp4'));
+            await fs.writeFile(target,'other');
+            await fs.utimes(target,past,past);
+          }
+          if(fault==='late-job') f.jobs.updatePayload(job.id,{...job.payload,userDisposition:'abandoned'});
+          return {status:'missing',parentStatus:'visible'};
+        },recheck:async()=>assert.fail()},issue.id,'resume_missing',[issue]);
+      assert.ok(result.ok);
+      assert.equal(result.processed,Number(fault==='metadata'));
+      assert.equal(f.control.dispatches,Number(fault==='metadata'));
+      const live=f.jobs.findById(job.id)!;
+      assert.equal(live.status,fault==='metadata'?'pending':'manual_wait');
+      if(fault==='metadata') assert.deepEqual(live.payload.reuploadAuthorizedFiles,['v.mp4']);
+    } finally { await f.close(); }
+  });
 }

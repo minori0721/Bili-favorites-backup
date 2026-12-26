@@ -23,7 +23,7 @@ import type { RecoveryLockAccess } from './recovery-work.js';
 import { PersistedDomainDecodeError } from '../repositories/domain-decoders.js';
 import { decodeRecoveryFiles } from './recovery-projection.js';
 import { RecoveryEvidencePreservationError, type RecoveryEvidenceResult } from './recovery-evidence-rebuild.js';
-import { canResumePartialUpload } from './partial-upload-resume.js';
+import { canResumePartialUpload, verifyUploadSnapshot, sameTransfer } from './partial-upload-resume.js';
 import {
   contentProofForFile, decodeUploadContentProof, type UploadFileContent,
 } from '../upload-content-proof.js';
@@ -412,8 +412,10 @@ export function createRecoveryAssessmentService(deps: Dependencies) {
         const observation = ownedPartial && parentVisible ? recordRemoteVisibilityObservation(prior, deps.now()) : undefined;
         if (ownedPartial && !acceptedButMissing && (!attempted || observation?.actionRequired)
           && local.status === 'available' && options.allowAutomatic
-          && canResumePartialUpload(job, local.session, results) && deps.resumeUpload(job)) {
-          return { changed: true, resumed: true };
+          && canResumePartialUpload(job, results)) {
+          const snapshot = await verifyUploadSnapshot(job, local.session, local.files, active);
+          if (!current() || !sameTransfer(deps.transferSessions, local.session, local.files)) return {changed:false, stale:true};
+          if (snapshot?.current() && deps.resumeUpload(job)) return { changed: true, resumed: true };
         }
         const assessment: RecoveryAssessment = {
           kind: mismatch ? "remote_size_conflict" : "partial_remote_state",

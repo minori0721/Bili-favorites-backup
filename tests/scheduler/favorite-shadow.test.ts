@@ -8,7 +8,7 @@ for (const size of [0,1,20,29,999,1000,1001,5000]) {
     const ids = Array.from({length:size}, (_,i) => 'BV' + i);
     const previous = new Set([...ids.slice(1), 'removed']);
     const read = async (page:number) => ids.slice((page-1)*1000,page*1000);
-    const a = createFavoriteMembership(read, async bvid => {assert.equal(bvid,'BV26');});
+    const a = createFavoriteMembership(read, async bvid => {assert.equal(bvid,'BV26');return 'uploader_only';});
     for (let page=1; page<=Math.max(1,Math.ceil(size/20)); page++) {
       const items = ids.slice((page-1)*20,page*20).filter(id=>id!=='BV26').map(bvid=>({bvid,title:bvid,upperName:'owner'}));
       await a.accept({items, total:size, page, pageSize:20, hasMore:page*20<size},page);

@@ -4,7 +4,7 @@ import { createFavoriteMembership } from './favorite-membership.js';
 import type { BiliContentPort } from '../ports/external.js';
 import { AccountOperationCancelled, type AccountIdentity, type BiliUser, type UserStore } from '../users.js';
 import type { StateManager, SourceAvailabilityReason } from '../state.js';
-import { BiliResponseFormatError, BiliRiskOrLoginError, type FavoriteItemsPage, type listFavoriteItemsPage, type resolveSelfVisibleFavoriteItem } from '../bili.js';
+import { BiliResponseFormatError, BiliRiskOrLoginError, type FavoriteGapReason, type FavoriteItemsPage, type listFavoriteItemsPage, type resolveSelfVisibleFavoriteItem } from '../bili.js';
 import type { queueCoverCache } from '../cover-cache.js';
 import { isAuthRefreshAttemptBlocked } from '../auth-refresh.js';
 import { safeErrorSummary } from '../diagnostics.js';
@@ -196,10 +196,10 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
             await pace();
             return authorized(user, assertCurrent, cookie => listIds(cookie, mediaId, page));
         }, async bvid => {
-            // Only reuse a positive visibility observation. Membership still requires fresh IDs.
+            // Reuse only the detail result until the next probe. Membership still requires fresh IDs.
             const availability = deps.state.getSourceAvailability(bvid);
-            if (availability?.reason === 'uploader_only' && Date.parse(availability.nextCheckAt || '') > deps.now()
-                && deps.state.getRelationStatus(user.id, mediaId, bvid)?.favoriteUnavailable) return;
+            if ((availability?.reason === 'uploader_only' || availability?.reason === 'api_not_found') && Date.parse(availability.nextCheckAt || '') > deps.now()
+                && deps.state.getRelationStatus(user.id, mediaId, bvid)?.favoriteUnavailable) return availability.reason;
             if (!confirmHidden) throw new BiliResponseFormatError('favorite.view.unavailable');
             await pace();
             return authorized(user, assertCurrent, cookie => confirmHidden(cookie, bvid));
@@ -548,7 +548,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
             assertCurrent();
         }
     }
-    async function recordPage(user: BiliUser, mediaId: number, folderTitle: string, items: Awaited<ReturnType<typeof listFavoriteItemsPage>>["items"], hidden: ReadonlySet<string>, page: number, pageSize: number, seenAt: string = new Date(deps.now()).toISOString(), assertCurrent: ReturnType<typeof checkpoint>, previous?: Set<string>) {
+    async function recordPage(user: BiliUser, mediaId: number, folderTitle: string, items: Awaited<ReturnType<typeof listFavoriteItemsPage>>["items"], hidden: ReadonlyMap<string, FavoriteGapReason>, page: number, pageSize: number, seenAt: string = new Date(deps.now()).toISOString(), assertCurrent: ReturnType<typeof checkpoint>, previous?: Set<string>) {
         assertCurrent();
         let newItems = 0;
         const resolved: Array<{item: (typeof items)[number]; indexInPage: number}> = [];
@@ -589,7 +589,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
                 && !["uploaded", "verified", "partial_verified"].includes(relation.backupStatus || ""));
             if (shouldAutoProbe && availability) {
                 if (item.unavailable && !item.selfVisible && !["confirmed_unavailable", "dormant"].includes(availability.state)) {
-                    const reason = hidden.has(item.bvid) ? "uploader_only" : "favorite_flag";
+                    const reason = hidden.get(item.bvid) ?? "favorite_flag";
                     const persistedNextAt = Date.parse(availability.nextCheckAt || "");
                     const nextAt = Number.isFinite(persistedNextAt) && persistedNextAt > deps.now()
                         ? persistedNextAt

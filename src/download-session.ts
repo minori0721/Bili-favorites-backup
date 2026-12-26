@@ -1000,21 +1000,28 @@ async function runFfprobe(filePath: string) {
   });
 }
 
+// Keep the original download manifest format, including overlapping samples
+// for short videos. Resume checks use the same open handle for identity checks.
+export async function sampleMediaHash(file: fs.promises.FileHandle, size: number) {
+  const length = Math.min(1024 * 1024, size);
+  const buffer = Buffer.allocUnsafe(length);
+  const hash = crypto.createHash("sha256").update(String(size));
+  for (const start of [0, size - length]) {
+    let offset = 0;
+    while (offset < length) {
+      const { bytesRead } = await file.read(buffer, offset, length - offset, start + offset);
+      if (!bytesRead) throw new Error("Media file truncated during sampling");
+      offset += bytesRead;
+    }
+    hash.update(buffer);
+  }
+  return hash.digest("hex");
+}
+
 async function quickFileHash(filePath: string, size: number) {
-  const sampleSize = Math.min(1024 * 1024, size);
   const file = await fs.promises.open(filePath, "r");
   try {
-    const first = Buffer.alloc(sampleSize);
-    const last = Buffer.alloc(sampleSize);
-    const firstRead = await file.read(first, 0, sampleSize, 0);
-    const lastPosition = Math.max(0, size - sampleSize);
-    const lastRead = await file.read(last, 0, sampleSize, lastPosition);
-    return crypto
-      .createHash("sha256")
-      .update(String(size))
-      .update(first.subarray(0, firstRead.bytesRead))
-      .update(last.subarray(0, lastRead.bytesRead))
-      .digest("hex");
+    return await sampleMediaHash(file, size);
   } finally {
     await file.close();
   }
