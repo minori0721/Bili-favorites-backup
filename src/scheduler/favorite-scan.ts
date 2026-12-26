@@ -4,13 +4,13 @@ import { createFavoriteMembership } from './favorite-membership.js';
 import type { BiliContentPort } from '../ports/external.js';
 import { AccountOperationCancelled, type AccountIdentity, type BiliUser, type UserStore } from '../users.js';
 import type { StateManager, SourceAvailabilityReason } from '../state.js';
-import { BiliResponseFormatError, BiliRiskOrLoginError, type FavoriteGapReason, type FavoriteItemsPage, type listFavoriteItemsPage, type resolveSelfVisibleFavoriteItem } from '../bili.js';
+import { BiliResponseFormatError, BiliRiskOrLoginError, type FavoriteItemsPage, type listFavoriteItemsPage, type resolveSelfVisibleFavoriteItem } from '../bili.js';
 import type { queueCoverCache } from '../cover-cache.js';
 import { isAuthRefreshAttemptBlocked } from '../auth-refresh.js';
 import { safeErrorSummary } from '../diagnostics.js';
 import { logManager } from '../logger.js';
 import { availabilityJitter } from './retry-policy.js';
-interface ScanDependencies extends Pick<BiliContentPort, 'listIds' | 'confirmHidden'> {
+interface ScanDependencies extends Pick<BiliContentPort, 'listIds' | 'checkMembership'> {
     state: Pick<StateManager, 'onFavoriteObserved' | 'favoriteIndex' | 'updateFavoriteOrder' | 'runAtomic' | 'getRelationStatus' | 'updateFolderScan' | 'markMissingFavoritesInactive' | 'getFolderScan' | 'missingFavoriteBvids' | 'recordFavoriteItem' | 'recordCoverCache' | 'getSourceAvailability' | 'listRelationsForBvid' | 'markAvailabilityPending'>;
     deletions: {
         folder(userId: string, mediaId: number): boolean;
@@ -81,17 +81,40 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
         return proof.current() ? proof : undefined;
     }
 
-    function commitScan(user: BiliUser, mediaId: number, check: ReturnType<typeof checkpoint>,
-        missing: Array<{bvid: string; lastSeenAt: string}>, save: () => void,
+    async function commitScan(user: BiliUser, mediaId: number, check: ReturnType<typeof checkpoint>,
+        missing: Array<{bvid: string; lastSeenAt: string}>, hasGaps: boolean, save: () => void,
         automatic?: {ids: readonly string[]; prior?: Proof}) {
         const prior = automatic?.prior;
         const agrees = prior && prior.ids.length === automatic.ids.length
             && prior.ids.every((id, i) => id === automatic.ids[i]);
+        // A second endpoint can veto a suspicious removal, never authorize one.
+        // Sample at most three candidates even when a whole folder disappears.
+        const checkMembership = deps.checkMembership;
+        let veto = false;
+        if (checkMembership && missing.length && (!automatic || agrees)) {
+            const suspicious = missing.filter(({bvid, lastSeenAt}) =>
+                (!automatic || prior?.candidates.get(bvid) === lastSeenAt)
+                && (hasGaps || missing.length > 1 || !automatic?.ids.length
+                    || deps.state.getRelationStatus(user.id, mediaId, bvid)?.favoriteUnavailable));
+            for (const {bvid} of suspicious.slice(0, 3)) {
+                await deps.sleep(1000);
+                try {
+                    if (!await authorized(user, check, cookie => checkMembership(cookie, mediaId, bvid))) continue;
+                    console.warn('[Scheduler] Favorite removal deferred: fav_state still present', mediaId, bvid);
+                } catch (error) {
+                    check();
+                    if (error instanceof AccountOperationCancelled || error instanceof BiliRiskOrLoginError) throw error;
+                    console.warn('[Scheduler] Favorite removal deferred:', mediaId, safeErrorSummary(error));
+                }
+                veto = true;
+                break;
+            }
+        }
         const candidates = new Map<string, string>();
         deps.state.runAtomic(() => {
             check();
             const confirmed = missing.filter(({bvid, lastSeenAt}) => {
-                if (check.observed?.has(bvid)) return false;
+                if (veto || check.observed?.has(bvid)) return false;
                 if (!automatic || (agrees && prior.candidates.get(bvid) === lastSeenAt)) return true;
                 candidates.set(bvid, lastSeenAt);
                 return false;
@@ -175,7 +198,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
         }
     }
     function membership(user: BiliUser, mediaId: number, assertCurrent: ReturnType<typeof checkpoint>, total?: number) {
-        const { listIds, confirmHidden } = deps;
+        const { listIds } = deps;
         // Pace unusual folders in small windows. Do not abandon a partially checked page.
         let windowStart = deps.now();
         let requests = 0;
@@ -195,14 +218,6 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
             if (!listIds) throw new BiliResponseFormatError('favorite.ids.unavailable');
             await pace();
             return authorized(user, assertCurrent, cookie => listIds(cookie, mediaId, page));
-        }, async bvid => {
-            // Reuse only the detail result until the next probe. Membership still requires fresh IDs.
-            const availability = deps.state.getSourceAvailability(bvid);
-            if ((availability?.reason === 'uploader_only' || availability?.reason === 'api_not_found') && Date.parse(availability.nextCheckAt || '') > deps.now()
-                && deps.state.getRelationStatus(user.id, mediaId, bvid)?.favoriteUnavailable) return availability.reason;
-            if (!confirmHidden) throw new BiliResponseFormatError('favorite.view.unavailable');
-            await pace();
-            return authorized(user, assertCurrent, cookie => confirmHidden(cookie, bvid));
         }, total);
     }
     async function listFavoriteItemsPageWithAuthRetry(user: BiliUser, mediaId: number, page: number, pageSize: number, context: { folderTitle: string; detail: string }, assertCurrent: ReturnType<typeof checkpoint>) {
@@ -337,7 +352,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
             return row?.activeInFavorite && Date.parse(row.lastSeenAt) === index.get(bvid)?.seen
                 ? [{bvid, lastSeenAt: row.lastSeenAt}] : [];
         });
-        commitScan(user, mediaId, assertCurrent, missing, () => {
+        await commitScan(user, mediaId, assertCurrent, missing, listing.hidden.size > 0, () => {
             deps.state.updateFavoriteOrder(user.id, mediaId, plan.moved, at);
             deps.state.updateFolderScan(user.id, mediaId, {
                 folderTitle, total, lastHotScanAt: at, lastHistoryScanAt: at, catchupPage: plan.next,
@@ -407,7 +422,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
             .filter(row => baseline.get(row.bvid)?.seen === Date.parse(row.lastSeenAt));
         const verified: string[][] | undefined = previous && missing.length ? [] : undefined;
         if (missing.length) await listing.verifyRemoval(verified);
-        commitScan(user, mediaId, assertCurrent, missing, () => {
+        await commitScan(user, mediaId, assertCurrent, missing, listing.hidden.size > 0, () => {
             deps.state.updateFolderScan(user.id, mediaId, {
                 folderTitle, initStatus: "complete", nextHistoryPage: 1, catchupPage: 1,
                 lastHotScanAt: scanStartedAt, lastHistoryScanAt: scanStartedAt, total: listing.total,
@@ -548,7 +563,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
             assertCurrent();
         }
     }
-    async function recordPage(user: BiliUser, mediaId: number, folderTitle: string, items: Awaited<ReturnType<typeof listFavoriteItemsPage>>["items"], hidden: ReadonlyMap<string, FavoriteGapReason>, page: number, pageSize: number, seenAt: string = new Date(deps.now()).toISOString(), assertCurrent: ReturnType<typeof checkpoint>, previous?: Set<string>) {
+    async function recordPage(user: BiliUser, mediaId: number, folderTitle: string, items: Awaited<ReturnType<typeof listFavoriteItemsPage>>["items"], hidden: ReadonlySet<string>, page: number, pageSize: number, seenAt: string = new Date(deps.now()).toISOString(), assertCurrent: ReturnType<typeof checkpoint>, previous?: Set<string>) {
         assertCurrent();
         let newItems = 0;
         const resolved: Array<{item: (typeof items)[number]; indexInPage: number}> = [];
@@ -589,7 +604,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
                 && !["uploaded", "verified", "partial_verified"].includes(relation.backupStatus || ""));
             if (shouldAutoProbe && availability) {
                 if (item.unavailable && !item.selfVisible && !["confirmed_unavailable", "dormant"].includes(availability.state)) {
-                    const reason = hidden.get(item.bvid) ?? "favorite_flag";
+                    const reason = availability.reason;
                     const persistedNextAt = Date.parse(availability.nextCheckAt || "");
                     const nextAt = Number.isFinite(persistedNextAt) && persistedNextAt > deps.now()
                         ? persistedNextAt
@@ -601,7 +616,7 @@ export function createFavoriteScan(deps: ScanDependencies): FavoriteScanPort & {
                         preferredUserId: user.id,
                         notBefore: nextAt,
                         availabilityRound: availability.checkRound,
-                        availabilityReason: hidden.has(item.bvid) ? reason : availability.reason,
+                        availabilityReason: reason,
                     }));
                 } else if (!item.unavailable && !item.selfVisible
                     && (!previousRelation || previousRelation.favoriteUnavailable)) {

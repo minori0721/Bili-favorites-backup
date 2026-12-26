@@ -340,6 +340,8 @@ async function runAvailabilityProbe(job: PersistentJobRecord, beforeRequest: Acc
         transientReason = snapshot.availabilityReason === "empty_response"
           ? "B站详情返回空响应"
           : "B站详情暂时无法确认";
+        const codes = snapshot.apiCodes?.filter(code => Number.isSafeInteger(code) && code !== 0);
+        if (codes?.length) transientReason += "（返回码 " + codes.join(", ") + "）";
       } catch (error: unknown) {
         assertCurrent();
         if (error instanceof BiliRiskOrLoginError || (isRecord(error) && (error.biliRiskControl || error.biliLoginRequired))) {

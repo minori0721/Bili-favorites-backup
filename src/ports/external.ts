@@ -1,11 +1,11 @@
 import type { BiliCookie } from '../users.js';
-import type { VideoPageSnapshotResult, confirmFavoriteGap, listFavoriteIdsPage, listFavoriteItemsPage, refreshUserAuth, resolveSelfVisibleFavoriteItem } from '../bili.js';
+import type { VideoPageSnapshotResult, checkFavoriteState, listFavoriteIdsPage, listFavoriteItemsPage, refreshUserAuth, resolveSelfVisibleFavoriteItem } from '../bili.js';
 import type { AppConfig } from '../config.js';
 import type { BBDownProbePage, BBDownProbeTarget } from '../downloader.js';
 import type { inspectRemoteFileSize, verifyRemoteFiles } from '../uploader.js';
 export interface BiliContentPort {
   listIds?: typeof listFavoriteIdsPage;
-  confirmHidden?: typeof confirmFavoriteGap;
+  checkMembership?: typeof checkFavoriteState;
   listPage: typeof listFavoriteItemsPage;
   refreshAuth: typeof refreshUserAuth;
   selfVisible: typeof resolveSelfVisibleFavoriteItem;

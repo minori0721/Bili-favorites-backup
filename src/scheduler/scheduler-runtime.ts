@@ -12,7 +12,7 @@ import { createTransferQueues, queueHighWater, type QueueFactory } from './trans
 import crypto from "node:crypto";
 import {
 getVideoPageSnapshot,
-listFavoriteItemsPage, listFavoriteIdsPage, confirmFavoriteGap,
+listFavoriteItemsPage, listFavoriteIdsPage, checkFavoriteState,
 resolveSelfVisibleFavoriteItem,
 type VideoPageSnapshotResult,
 type VideoPageSnapshotOptions
@@ -159,7 +159,7 @@ export interface SchedulerDependencies {
   cacheInspector?: (rootDir: string, concurrency?: number) => Promise<DownloadCacheInspection>;
   remoteFileInspector?: typeof inspectRemoteFileSize;
   refreshAccount?: (userId: string, reason: 'on_error') => Promise<void>;
-  biliContent?: Pick<BiliContentPort, 'listPage' | 'selfVisible' | 'listIds' | 'confirmHidden'>;
+  biliContent?: Pick<BiliContentPort, 'listPage' | 'selfVisible' | 'listIds' | 'checkMembership'>;
   remoteStorage?: Pick<RemoteStoragePort, 'list' | 'verify' | 'inspect'>;
   legacyTempDir?: string;
   clock?: ClockPort;
@@ -205,7 +205,7 @@ export class SchedulerRuntime implements SchedulerControl {
   private readonly legacyCacheRecovery: ReturnType<typeof createLegacyCacheRecovery>;
   private readonly staleActiveBackupMs = 20 * 60_000;
   private remoteStorage?: Pick<RemoteStoragePort, 'list' | 'verify' | 'inspect'>;
-  private readonly biliContent?: Pick<BiliContentPort, 'listPage' | 'selfVisible' | 'listIds' | 'confirmHidden'>;
+  private readonly biliContent?: Pick<BiliContentPort, 'listPage' | 'selfVisible' | 'listIds' | 'checkMembership'>;
   private readonly remoteVerificationIO = createRemoteVerificationIO({
     list: remotePath => this.remoteStorage?.list(remotePath) || listRemoteDir(this.configStore.get(), remotePath),
     now:()=>this.now(),sleep:ms => this.sleep(ms),
@@ -455,7 +455,7 @@ export class SchedulerRuntime implements SchedulerControl {
       generation: () => this.runtime.generation,
       canRun: () => this.runtime.accepting && !this.maintenance.isAnyLocked(),
       listIds: this.biliContent ? this.biliContent.listIds : listFavoriteIdsPage,
-      confirmHidden: this.biliContent ? this.biliContent.confirmHidden : confirmFavoriteGap,
+      checkMembership: this.biliContent ? this.biliContent.checkMembership : checkFavoriteState,
       listPage: this.biliContent?.listPage || listFavoriteItemsPage,
       refreshAccount: dependencies.refreshAccount ?? (() => Promise.reject(new Error('Account refresh service is unavailable'))),
       resolveSelfVisible: this.biliContent?.selfVisible || resolveSelfVisibleFavoriteItem,

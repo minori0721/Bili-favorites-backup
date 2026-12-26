@@ -9,7 +9,7 @@ import { createFavoriteMembership } from '../../src/scheduler/favorite-membershi
 import { createFavoriteScan } from '../../src/scheduler/favorite-scan.js';
 import { StateManager } from '../../src/state.js';
 import type { BiliUser } from '../../src/users.js';
-import { BiliResponseFormatError, BiliRiskOrLoginError, decodeFavoriteGapReason, decodeFavoriteItemsPage, type FavoriteItemsPage } from '../../src/bili.js';
+import { BiliResponseFormatError, BiliRiskOrLoginError, decodeFavoriteItemsPage, type FavoriteItemsPage } from '../../src/bili.js';
 import { createTestDir, removeTestDir } from '../helpers.js';
 import { availabilityJitter } from '../../src/scheduler/retry-policy.js';
 import { createSyncWorkflow } from '../../src/scheduler/sync-workflow.js';
@@ -37,14 +37,14 @@ function paginationFixture(total: number, reportShadow?: (report: import('../../
   const checks = {
     covers,
     ids: async (page: number) => data.slice((page - 1) * 1000, page * 1000).map(i => i.bvid),
-    hidden: async (_id: string): Promise<import('../../src/bili.js').FavoriteGapReason> => 'uploader_only',
+    membership: async (_id: string) => false,
   };
   const source = { generation: 0, total: total as number | undefined, stop: false, duplicate: false, change: false };
   const scan = createFavoriteScan({
     state, reportShadow, users: memoryUsers([user]), deletions: { folder: () => false, source: () => false },
     now: Date.now, random: () => 0, sleep: async () => {}, generation: () => source.generation, canRun: () => true,
     listIds: async (_, _id, page) => { calls.push(page); return checks.ids(page); },
-    confirmHidden: async (_, id) => checks.hidden(id),
+    checkMembership: async (_, _mediaId, id) => checks.membership(id),
     listPage: async (_, _id, page = 1, pageSize = 20) => {
       pages.push(page);
       if (page > Math.max(1, Math.ceil(data.length / pageSize))) throw new Error('past last page');
@@ -101,7 +101,7 @@ test('only a complete, consistent source listing can retire missing favorites', 
 });
 
 for (const mode of ['hot', 'history', 'all'] as const) {
-  test(mode + ' preserves positions and schedules only an availability probe for uploader-only gaps', async () => {
+  test(mode + ' preserves positions and schedules only an availability probe for missing details', async () => {
     const f = paginationFixture(29);
     try {
       f.omitted.add('BVTEST26');
@@ -115,7 +115,7 @@ for (const mode of ['hot', 'history', 'all'] as const) {
       assert.equal(relation?.activeInFavorite, true);
       assert.equal(relation?.favOrder, 27);
       assert.equal(f.state.getRelationStatus(user.id, 1, 'BVTEST27')?.favOrder, 28);
-      assert.equal(f.state.getSourceAvailability('BVTEST26')?.reason, 'uploader_only');
+      assert.equal(f.state.getSourceAvailability('BVTEST26')?.reason, 'favorite_flag');
       assert.equal(f.state.getFolderScan(user.id, 1, 'Favorites').initStatus, 'complete');
     } finally { f.state.close(); }
   });
@@ -160,7 +160,7 @@ for (const fault of ['risk', 'timeout', 'partial', 'duplicate', 'replacement', '
       f.source.total = 2;
       if (fault === 'hiddenRisk' || fault === 'visibleGap') {
         f.omitted.add('BVTEST1');
-        f.checks.hidden = async () => { throw fault === 'hiddenRisk' ? new BiliRiskOrLoginError('412') : new BiliResponseFormatError('unexpected'); };
+        f.checks.membership = async () => { throw fault === 'hiddenRisk' ? new BiliRiskOrLoginError('412') : new BiliResponseFormatError('unexpected'); };
       }
       f.checks.ids = async () => {
         if (fault === 'risk') throw new BiliRiskOrLoginError('412');
@@ -172,10 +172,10 @@ for (const fault of ['risk', 'timeout', 'partial', 'duplicate', 'replacement', '
         if (fault === 'readded') f.state.recordFavoriteItem(user.id, 1, 'Favorites', removed, undefined, '2099-01-01T00:00:00.000Z');
         return f.data.map(i => i.bvid);
       };
-      if (fault === 'readded') await full();
+      if (fault === 'readded' || fault === 'visibleGap') await full();
       else await assert.rejects(full());
       assert.equal(f.state.getRelationStatus(user.id, 1, removed.bvid)?.activeInFavorite, true);
-      assert.ok(!f.state.getRelationStatus(user.id, 1, 'BVTEST1')?.favoriteUnavailable);
+      assert.equal(!!f.state.getRelationStatus(user.id, 1, 'BVTEST1')?.favoriteUnavailable, fault === 'visibleGap' || fault === 'hiddenRisk');
     } finally { f.state.close(); }
   });
 }
@@ -198,7 +198,7 @@ test('empty folder needs a separately confirmed empty ID list, even after an inc
   } finally { f.state.close(); }
 });
 
-for (const reason of ['uploader_only','api_not_found'] as const) test(reason + ' retains verified archive and never schedules another upload', async () => {
+test('a detail gap retains verified archive and never schedules another upload', async () => {
   const f = paginationFixture(1);
   try {
     await f.scan.all(user, 1, 'Favorites');
@@ -206,7 +206,6 @@ for (const reason of ['uploader_only','api_not_found'] as const) test(reason + '
     f.state.markVerifiedUpload(id, '/archive', [{name: 'v.mp4', path: '/archive/v.mp4', verificationStatus: 'verified'}], user.id, 1);
     f.queued.length = 0;
     f.omitted.add(id);
-    f.checks.hidden = async () => reason;
     await f.scan.all(user, 1, 'Favorites');
     const relation = f.state.getRelationStatus(user.id, 1, id);
     assert.equal(relation?.backupStatus, 'verified');
@@ -217,15 +216,16 @@ for (const reason of ['uploader_only','api_not_found'] as const) test(reason + '
   } finally { f.state.close(); }
 });
 
-for (const reason of ['uploader_only','api_not_found'] as const) test(reason + ' refreshes ID membership without repeating a pending detail check', async () => {
+test('refreshes ID membership without extending pending detail checks', async () => {
   const f = paginationFixture(1001);
   try {
-    let details = 0;
-    f.checks.hidden = async () => { details++; return reason; };
     f.omitted.add('BVTEST1000');
-    for (let i = 0; i < 2; i++) await f.scan.history(user, 1, 'Favorites', false, 50);
+    await f.scan.history(user, 1, 'Favorites', false, 50);
+    const due = f.state.getSourceAvailability('BVTEST1000')?.nextCheckAt;
+    await f.scan.history(user, 1, 'Favorites', false, 50);
     assert.deepEqual(f.calls, [2, 2]);
-    assert.equal(details, 1);
+    assert.ok(due);
+    assert.equal(f.state.getSourceAvailability('BVTEST1000')?.nextCheckAt, due);
     assert.equal(f.state.getRelationStatus(user.id, 1, 'BVTEST1000')?.favOrder, 1001);
   } finally { f.state.close(); }
 });
@@ -237,7 +237,7 @@ test('a second ID page must confirm the boundary before retirement, including ex
     const listing = createFavoriteMembership(async page => {
       if (page === 2 && changed) return [data[0].bvid];
       return data.slice((page - 1) * 1000, page * 1000).map(i => i.bvid);
-    }, async () => assert.fail('no gaps expected'));
+    });
     for (let page = 1; page <= Math.ceil(total / 20); page++) {
       await listing.accept({ items: data.slice((page - 1) * 20, page * 20), page, pageSize: 20, total, hasMore: page * 20 < total }, page);
     }
@@ -256,7 +256,7 @@ test('reordered visible items cannot be explained away as hidden; a duplicate ac
       f.source.duplicate = false;
       f.omitted.add('BVTEST20');
       f.checks.ids = async () => f.data.map(i => i.bvid).reverse();
-      f.checks.hidden = async () => assert.fail('contradictory order must abort before detail requests');
+      f.checks.membership = async () => assert.fail('contradictory order must abort before removal checks');
       await assert.rejects(f.scan[mode](user, 1, 'Favorites', false), BiliResponseFormatError);
       assert.equal(f.state.getRelationStatus(user.id, 1, 'BVTEST20'), null);
     } finally { f.state.close(); }
@@ -1040,7 +1040,7 @@ test('rotating samples cannot authorize a deep removal concealed by a simultaneo
   } finally { f.state.close(); }
 });
 
-for (const page of [3,36]) {
+for (const page of [3,8,36,44]) {
   test('automatic scan advances past missing video details on page ' + page, async () => {
     const f = paginationFixture(1000);
     try {
@@ -1051,33 +1051,31 @@ for (const page of [3,36]) {
       const privateId = f.data[gap - 1].bvid;
       f.state.runAtomic(() => {
         f.data.forEach((video,i) => {
-          if (i !== gap && !(page === 3 && i === gap - 1))
+          if (i !== gap && !(page !== 36 && i === gap - 1))
             f.state.recordFavoriteItem(user.id,1,'Favorites',video,{favOrder:i+1});
         });
       });
       f.omitted.add(missing);
-      if (page === 3) f.omitted.add(privateId);
-      f.checks.hidden = async id => decodeFavoriteGapReason({data:id === missing
-        ? {code:-404,message:'啥都木有'} : {code:62012}});
+      if (page !== 36) f.omitted.add(privateId);
       assert.equal((await f.workflow.run(false,false)).completed,1);
       assert.ok(f.pages.includes(page));
       assert.equal(f.state.getFolderScan(user.id,1,'Favorites').catchupPage,20);
       f.state.reload();
       assert.equal(f.state.favoriteIndex(user.id,1).size,1000);
       assert.equal(f.state.getRelationStatus(user.id,1,missing)?.favOrder,gap+1);
-      assert.equal(f.state.getSourceAvailability(missing)?.reason,'api_not_found');
+      assert.equal(f.state.getSourceAvailability(missing)?.reason,'favorite_flag');
       assert.ok(f.probes.includes(missing));
       assert.ok(!f.queued.includes(missing));
-      if (page === 3) {
-        assert.equal(f.state.getSourceAvailability(privateId)?.reason,'uploader_only');
+      if (page !== 36) {
+        assert.equal(f.state.getSourceAvailability(privateId)?.reason,'favorite_flag');
         assert.ok(!f.queued.includes(privateId));
       }
     } finally { f.state.close(); }
   });
 }
 
-for (const fault of ['none','risk','network','unknown','duplicate','readd','reset','stale-ids']) {
-  test('mixed -404, uploader-only and genuine removal with ' + fault, async () => {
+for (const fault of ['none','risk','network','unknown','still-present','duplicate','readd','reset','stale-ids']) {
+  test('detail gaps and genuine removal with ' + fault, async () => {
     const f = paginationFixture(126);
     try {
       await f.scan.all(user,1,'Favorites');
@@ -1100,14 +1098,15 @@ for (const fault of ['none','risk','network','unknown','duplicate','readd','rese
         }
         return ids;
       };
-      f.checks.hidden = async id => {
-        if (id === one) return decodeFavoriteGapReason({data:{code:-404}});
+      f.checks.membership = async id => {
+        if (id !== old.bvid) throw new Error('wrong removal candidate');
+        if (fault === 'still-present') return true;
         if (fault === 'risk') throw new BiliRiskOrLoginError('412');
         if (fault === 'network') throw Error('ETIMEDOUT');
-        if (fault === 'unknown') return decodeFavoriteGapReason({data:{code:62004}});
+        if (fault === 'unknown') throw new BiliResponseFormatError('fav_state');
         if (fault === 'reset') f.scan.reset();
         if (fault === 'readd') f.state.recordFavoriteItem(user.id,1,'Favorites',old);
-        return 'uploader_only';
+        return false;
       };
       const result = await f.workflow.run(false,false);
       f.state.reload();
@@ -1118,10 +1117,50 @@ for (const fault of ['none','risk','network','unknown','duplicate','readd','rese
       assert.ok(!f.queued.includes(one) && !f.queued.includes(two));
       if (fault === 'none') {
         assert.equal(result.completed,1);
-        assert.equal(f.state.getSourceAvailability(one)?.reason,'api_not_found');
-        assert.equal(f.state.getSourceAvailability(two)?.reason,'uploader_only');
+        assert.equal(f.state.getSourceAvailability(one)?.reason,'favorite_flag');
+        assert.equal(f.state.getSourceAvailability(two)?.reason,'favorite_flag');
       }
       if (fault === 'risk') assert.ok(f.state.getUserCooldown(user.id));
     } finally { f.state.close(); }
   });
 }
+
+for (const veto of [false,true]) {
+  test('bounded fav_state checks on empty folder, first round never removes, veto=' + veto, async () => {
+    const f = paginationFixture(25);
+    try {
+      await f.scan.all(user,1,'Favorites');
+      f.data.length = f.source.total = 0;
+      let calls = 0;
+      f.checks.membership = async () => ++calls === 2 && veto;
+      const count = () => f.state.favoriteIndex(user.id,1).size;
+      await f.workflow.run(false,false);
+      assert.equal(calls,0);
+      assert.equal(count(),25);
+      await f.workflow.run(false,false);
+      assert.equal(calls,veto ? 2 : 3);
+      assert.equal(count(),veto ? 25 : 0);
+      if (veto) {
+        await f.workflow.run(false,false);
+        assert.equal(count(),25);
+        await f.workflow.run(false,false);
+        assert.equal(count(),0);
+      }
+    } finally { f.state.close(); }
+  });
+}
+
+test('a complete detail gap keeps all IDs and never queries fav_state for known membership', async () => {
+  const f = paginationFixture(1000);
+  try {
+    let checks = 0;
+    f.checks.membership = async () => { checks++; return false; };
+    for (const entry of f.data) f.omitted.add(entry.bvid);
+    await f.scan.all(user,1,'Favorites');
+    assert.equal(checks,0);
+    assert.deepEqual(f.calls,[1]);
+    assert.equal(f.state.favoriteIndex(user.id,1).size,1000);
+    assert.equal(f.probes.length,1000);
+    assert.deepEqual(f.queued,[]);
+  } finally { f.state.close(); }
+});

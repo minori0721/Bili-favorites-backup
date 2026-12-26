@@ -200,27 +200,38 @@ export async function listFavoriteIdsPage(cookie: BiliCookie, mediaId: number, p
   return decodeFavoriteIdsPage(await requestBiliJson(cookie, 'https://api.bilibili.com/x/v3/fav/resource/ids?' + params));
 }
 
-export async function confirmFavoriteGap(cookie: BiliCookie, bvid: string) {
-  const response = await requestBiliResponse(cookie, 'https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid));
-  return decodeFavoriteGapReason(response);
+// Public BV identifier format: https://github.com/pskdje/bilibili-API-collect/blob/main/docs/misc/bvid_desc.md
+// list-all requires the numeric resource ID, including for videos missing from /view.
+export function favoriteResourceId(bvid: string) {
+  const alphabet = 'FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf';
+  if (!/^BV1[0-9A-Za-z]{9}$/.test(bvid)) throw new BiliResponseFormatError('favorite.bvid');
+  let value = 0n;
+  for (const i of [9, 7, 5, 6, 4, 8, 3, 10, 11]) {
+    const digit = alphabet.indexOf(bvid[i]);
+    if (digit < 0) throw new BiliResponseFormatError('favorite.bvid');
+    value = value * 58n + BigInt(digit);
+  }
+  const base = 1n << 51n;
+  if (value < base || value >= 2n * base) throw new BiliResponseFormatError('favorite.bvid.range');
+  const aid = Number((value - base) ^ 23442827791579n);
+  if (!aid) throw new BiliResponseFormatError('favorite.aid');
+  return aid;
 }
 
-export type FavoriteGapReason = "uploader_only" | "api_not_found";
+export function decodeFavoriteState(data: unknown, mediaId: number) {
+  const rows = normalizeFavoriteFolderListResponse(data).filter(row => row.id === mediaId);
+  if (rows.length !== 1 || (rows[0].fav_state !== 0 && rows[0].fav_state !== 1))
+    throw new BiliResponseFormatError('favorite.fav_state');
+  return rows[0].fav_state === 1;
+}
 
-// Only the view API business code explains a gap in a validated ID list.
-// A transport failure (including HTTP 404) is never membership evidence.
-export function decodeFavoriteGapReason(response: unknown): FavoriteGapReason {
-  const body = record(response);
-  const {code, message} = record(body.data);
-  const status = Number(body.status ?? body.statusCode ?? 200);
-  if (isRiskOrLoginStatus(status) || isRiskOrLoginApiError(Number(code), String(message || ""))) {
-    throw new BiliRiskOrLoginError("Bili API access denied during favorite gap check");
-  }
-  if (status !== 200) throw new BiliResponseFormatError("favorite.view.status");
-  if (code === 62012) return "uploader_only";
-  if (code === -404) return "api_not_found";
-  decodeBiliEnvelope(response, 'favorite.view');
-  throw new BiliResponseFormatError('favorite.pagination.unexplained_gap');
+export async function checkFavoriteState(cookie: BiliCookie, mediaId: number, bvid: string) {
+  const params = new URLSearchParams({ up_mid: String(cookie.DedeUserID), type: '2', rid: String(favoriteResourceId(bvid)) });
+  const response = await requestBiliResponse(cookie, 'https://api.bilibili.com/x/v3/fav/folder/created/list-all?' + params);
+  const status = Number(record(response).status ?? record(response).statusCode ?? 200);
+  if (isRiskOrLoginStatus(status)) throw new BiliRiskOrLoginError('Favorite membership check denied');
+  if (status !== 200) throw new BiliResponseFormatError('favorite.fav_state.status');
+  return decodeFavoriteState(decodeBiliEnvelope(response, 'favorite.fav_state'), mediaId);
 }
 
 function onlineItemFromRaw(raw: unknown, kind: OnlineContentKind, index: number): OnlineContentItem {
@@ -711,7 +722,15 @@ export interface VideoPageEndpointObservation {
   apiCode?: number;
 }
 
-const DEFINITIVE_UNAVAILABLE_API_CODES = new Set([-404, 62002]);
+export function classifyVideoApiCode(apiCode: number): VideoPageEndpointObservation {
+  switch (apiCode) {
+    case -404: return { availability: 'unavailable', reason: 'api_not_found', apiCode };
+    case 62002: return { availability: 'unavailable', reason: 'submission_invisible', apiCode };
+    case 62004: return { availability: 'unknown', reason: 'under_review', apiCode };
+    case 62012: return { availability: 'unknown', reason: 'uploader_only', apiCode };
+    default: return { availability: 'unknown', reason: 'temporary_error', apiCode };
+  }
+}
 
 /**
  * Combine the two public detail endpoints without treating an arbitrary API
@@ -965,19 +984,19 @@ export async function inspectVideoPageSnapshot(
       continue;
     }
 
-    const body = record(record(responseBody).data);
-    const apiCode = Number(body.code ?? 0);
+    const response = record(responseBody);
+    const status = Number(response.status ?? response.statusCode ?? 200);
+    const body = record(response.data);
+    const apiCode = body.code;
+    if (isRiskOrLoginStatus(status) || isRiskOrLoginApiError(Number(apiCode), String(body.message || ""))) {
+      throw new BiliRiskOrLoginError(`Bili API access denied (status ${status}, code ${Number(apiCode)})`);
+    }
+    if (status !== 200 || typeof apiCode !== "number" || !Number.isSafeInteger(apiCode)) {
+      observations.push({ availability: "unknown", reason: "temporary_error" });
+      continue;
+    }
     if (apiCode !== 0) {
-      const message = String(body.message || `Bili API returned code ${apiCode}`);
-      if (isRiskOrLoginApiError(apiCode, message)) {
-        throw new BiliRiskOrLoginError(`Bili API code ${apiCode}: ${message}`);
-      }
-      observations.push({
-        availability: DEFINITIVE_UNAVAILABLE_API_CODES.has(apiCode) ? "unavailable" : "unknown",
-        reason: apiCode === 62002 ? "submission_invisible" : apiCode === -404 ? "api_not_found"
-          : apiCode === 62004 ? "under_review" : apiCode === 62012 ? "uploader_only" : "temporary_error",
-        apiCode,
-      });
+      observations.push(classifyVideoApiCode(apiCode));
       continue;
     }
     const data = record(body.data);

@@ -253,3 +253,41 @@ for (const fallback of ['view', 'player'] as const) {
     assert.equal(requests, 1);
   });
 }
+
+for (const [code,reason] of [[62002,'submission_invisible'],[-404,'api_not_found'],[62004,'under_review'],
+  [62012,'uploader_only'],[98765,'temporary_error']] as const) {
+  test('missing detail stays collected through duplicate requests and background classification ' + code, async () => {
+    const f = await fixture(async () => inspectVideoPageSnapshot({
+      view: async () => ({status:200, data:{code}}), player: async () => assert.fail('unexpected player'),
+    },bvid));
+    try {
+      f.state.recordFavoriteItem('u1',1,'One',{bvid,title:'Untitled',upperName:'Unknown',unavailable:true});
+      for (let i=0; i<2; i++) f.admission.enqueueAvailability(bvid);
+      assert.equal(f.jobs.list(['access_probe'],10).length,1);
+      await f.probes.availability(claim(f));
+      f.state.reload();
+      assert.equal(f.state.getRelationStatus('u1',1,bvid)?.activeInFavorite,true);
+      assert.equal(f.state.getVideoMeta(bvid)?.title,'Fake');
+      assert.equal(f.state.getSourceAvailability(bvid)?.reason,reason);
+      const job = f.jobs.findByDedupeKey('access_probe:'+bvid);
+      assert.equal(job?.status,'retry_wait');
+      if (code === 98765) assert.match(job?.lastError || '',/98765/);
+      assert.equal(f.jobs.list(['download'],10).length,0);
+    } finally { await f.close(); }
+  });
+}
+
+test('transport failures and malformed business codes cannot confirm unavailability', async () => {
+  for (const response of [{status:404,data:{code:-404}},{status:500,data:{code:62002}},{data:{code:'-404'}}]) {
+    const result = await inspectVideoPageSnapshot({
+      view: async url => url.includes('/detail?') ? response : {data:{code:62002}},
+      player: async () => assert.fail('unexpected player'),
+    },bvid);
+    assert.equal(result.availability,'unknown');
+  }
+  for (const response of [{status:412,data:{code:-404}},{data:{code:-101}},{data:{code:-404,message:'请先登录'}}]) {
+    await assert.rejects(inspectVideoPageSnapshot({
+      view: async () => response, player: async () => assert.fail('unexpected player'),
+    },bvid),/access denied/);
+  }
+});

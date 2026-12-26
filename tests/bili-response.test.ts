@@ -6,7 +6,7 @@ import {
   decodeBiliEnvelope,
   decodeFavoriteItemsPage,
   decodeFavoriteIdsPage,
-  decodeFavoriteGapReason,
+  classifyVideoApiCode, decodeFavoriteState, favoriteResourceId,
   BiliRiskOrLoginError,
   decodeOnlineContentPage,
   normalizeFavoriteFolderListResponse,
@@ -123,16 +123,14 @@ test('online decoders validate consumed nested objects without rejecting unrelat
 });
 
 test('favorite ID evidence must be a video list and empty continuations require reconciliation', () => {
-  assert.equal(decodeFavoriteGapReason({ data: { code: 62012 } }), 'uploader_only');
-  assert.equal(decodeFavoriteGapReason({ data: { code: -404 } }), 'api_not_found');
-  assert.throws(() => decodeFavoriteGapReason({status:404, data:'Not Found'}));
-  assert.throws(() => decodeFavoriteGapReason({status:404, data:{code:-404}}));
-  assert.throws(() => decodeFavoriteGapReason({status:412, data:{code:-404}}), BiliRiskOrLoginError);
-  assert.throws(() => decodeFavoriteGapReason({data:{code:-404,message:'请先登录'}}), BiliRiskOrLoginError);
-  assert.throws(() => decodeFavoriteGapReason({ data: { code: -412 } }), BiliRiskOrLoginError);
-  for (const code of [0, 404, '-404', 62004, '62012', undefined]) {
-    assert.throws(() => decodeFavoriteGapReason({ data: { code, data: {} } }));
-  }
+  assert.equal(favoriteResourceId('BV17x411w7KC'), 170001);
+  assert.equal(favoriteResourceId('BV1xx411c7mD'), 2);
+  for (const bad of ['BV17x411w7K0', 'BV0', 'BV1FFFFFFFFF']) assert.throws(() => favoriteResourceId(bad));
+  for (const flag of [0,1]) assert.equal(decodeFavoriteState({list:[{id:5,fav_state:1-flag},{id:4,fav_state:flag}]},4),!!flag);
+  for (const list of [[],null,[{id:1,fav_state:0}],[{id:4,fav_state:'0'}],[{id:4}], [{id:4,fav_state:0},{id:4,fav_state:1}]])
+    assert.throws(() => decodeFavoriteState({list},4));
+  for (const [code,reason] of [[62012,'uploader_only'],[-404,'api_not_found'],[62002,'submission_invisible'],[62004,'under_review'],[76543,'temporary_error']] as const)
+    assert.deepEqual(classifyVideoApiCode(code), {apiCode:code, reason, availability: code === -404 || code === 62002 ? 'unavailable' : 'unknown'});
   const video = { type: 2, bvid: 'BV1234567890' };
   assert.deepEqual(decodeFavoriteIdsPage([video]), [video.bvid]);
   for (const value of [null, {}, [null], [{...video, type: 12}], [{...video, bv_id: 'wrong'}], [{...video, bvid: 'bad'}]]) {
