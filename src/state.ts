@@ -753,6 +753,10 @@ export class StateManager {
     return archiveTransfer.restoreExistingArchiveProof(this.access, ...args);
   }
 
+  relocateCandidate(...args: Inputs<typeof archiveTransfer.relocateCandidate>) {
+    return archiveTransfer.relocateCandidate(this.access, ...args);
+  }
+
   recordRemoteConflictCandidate(...args: Inputs<typeof archiveTransfer.recordRemoteConflictCandidate>) {
     return archiveTransfer.recordRemoteConflictCandidate(this.access, ...args);
   }

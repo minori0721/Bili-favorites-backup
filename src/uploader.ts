@@ -1,3 +1,4 @@
+import { createUploadReuse } from './upload-reuse.js';
 import { knownCode } from './failure-diagnosis.js';
 import type { TransferSessionRepository } from './repositories/transfer-sessions.js';
 import { sanitizeSegment, joinRemotePath } from "./utils.js";
@@ -822,6 +823,7 @@ export interface UploadClient extends RemoteDirectoryClient {
 }
 
 export interface UploadOptions {
+  readRemoteContent?: RemoteContentReader;
   candidateProgress?: import('./candidate-progress.js').CandidateProgress;
   onCandidateFile?: (file: import('./candidate-progress.js').CandidateFile) => void;
   assertCurrent?: () => void;
@@ -912,6 +914,8 @@ async function uploadWithAListDirect(
     preparedEntries.push({ ...entry, localFile, remoteFile, stat });
   }
 
+  const reuse = createUploadReuse(config, options.assertCurrent, options.readRemoteContent);
+  const canRead = !options.client || !!options.readRemoteContent;
   let groupDecision: UploadGroupPreflightDecision;
   try {
     groupDecision = await preflightUploadGroup(
@@ -920,6 +924,7 @@ async function uploadWithAListDirect(
         remoteFile: entry.remoteFile,
         expectedSize: entry.stat.size,
         currentSessionPutAccepted: receipts.has(entry.relativePath),
+        confirmContent: canRead ? () => reuse.match(entry.localFile, entry.stat, entry.remoteFile) : undefined,
       })),
       options,
       resolver,
@@ -1103,6 +1108,7 @@ async function uploadWithAListDirect(
     throw new UploadOperationError(classifyUploadError(emptyError, remotePath));
   }
 
+  await reuse.verify();
   const allVerified = uploadedFiles.every((file) => file.verificationStatus === "verified");
   return {
     remotePath,
@@ -1346,6 +1352,8 @@ async function uploadWithTransferSession(
     ...entry, sessionFile: store.getFile(session.id, entry.relativePath, sessionGeneration)!,
   }));
 
+  const reuse = createUploadReuse(config, options.assertCurrent, options.readRemoteContent);
+  const canRead = !options.client || !!options.readRemoteContent;
   let groupDecision: UploadGroupPreflightDecision;
   try {
     groupDecision = await preflightUploadGroup(
@@ -1354,7 +1362,9 @@ async function uploadWithTransferSession(
         remoteFile: entry.sessionFile.finalPath,
         expectedSize: entry.stat.size,
         currentSessionPutAccepted: Boolean(entry.sessionFile.putAcceptedAt),
-        confirmContent: () => confirmContent(entry.sessionFile),
+        confirmContent: () => options.uploadContentProof || !canRead || options.resumeOnly
+          ? confirmContent(entry.sessionFile)
+          : reuse.match(entry.localFile, entry.stat, entry.sessionFile.finalPath),
       })),
       options,
       resolver,
@@ -1565,6 +1575,8 @@ async function uploadWithTransferSession(
     }
   }
 
+  await reuse.verify();
+  assertSessionCurrent(session.id, sessionGeneration);
   const allVerified = finalFiles.length === preparedEntries.length && finalFiles.every((file) => file.verificationStatus === "verified");
   const phase: TransferSessionPhase = allVerified && !options.deferSessionCompletion
     ? "completed"

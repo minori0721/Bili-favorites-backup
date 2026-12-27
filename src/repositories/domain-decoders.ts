@@ -336,6 +336,20 @@ export function decodeExistingArchiveProof(value: unknown, context: string): Exi
   };
 }
 
+function decodeOrganization(value: unknown, context: string): NonNullable<RemoteConflictCandidateRecord['organization']> {
+  const row = record(value, context);
+  const phase = row.phase;
+  if ((phase !== 'ready' && phase !== 'copying' && phase !== 'grace' && phase !== 'empty' && phase !== 'done')
+    || typeof row.storage !== 'string' || !/^[a-f0-9]{64}$/.test(row.storage)
+    || !Array.isArray(row.hashes) || !row.hashes.every(x => typeof x === 'string' && /^[a-f0-9]{32}$/.test(x))
+    || typeof row.due !== 'number' || !Number.isSafeInteger(row.due) || row.due < 0
+    || (row.retained !== undefined && (typeof row.retained !== 'string' || !/^[a-f0-9]{64}$/.test(row.retained)))
+    || (row.discard !== undefined && typeof row.discard !== 'boolean')
+    || (row.alternate !== undefined && typeof row.alternate !== 'boolean'))
+    throw new PersistedDomainDecodeError(context, 'invalid archive organization');
+  return {storage: row.storage, phase, hashes: row.hashes, due: row.due, alternate: row.alternate, discard: row.discard, retained: row.retained};
+}
+
 function decodeConflictCandidate(value: unknown, context: string): RemoteConflictCandidateRecord {
   const source = record(value, context);
   const resolution = source.resolution;
@@ -349,6 +363,7 @@ function decodeConflictCandidate(value: unknown, context: string): RemoteConflic
     createdAt: requiredString(source, 'createdAt', context),
     resolvedAt: optionalString(source, 'resolvedAt', context),
     resolution,
+    organization: optionalRecord(source, 'organization', context, decodeOrganization),
     originalRemotePath: requiredString(source, 'originalRemotePath', context),
     candidateRemotePath: requiredString(source, 'candidateRemotePath', context),
     reasonCode: requiredString(source, 'reasonCode', context),

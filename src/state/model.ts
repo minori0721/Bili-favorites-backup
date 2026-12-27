@@ -91,7 +91,18 @@ export interface RemoteConflictArchiveRecord {
   files: Array<{ name: string; oldPath: string; archivedPath: string; size?: number }>;
 }
 
+export interface ArchiveOrganization {
+  storage: string;
+  phase: 'ready' | 'copying' | 'grace' | 'empty' | 'done';
+  hashes: string[];
+  due: number;
+  alternate?: boolean;
+  discard?: boolean;
+  retained?: string;
+}
+
 export interface RemoteConflictCandidateRecord {
+  organization?: ArchiveOrganization;
   id: string;
   createdAt: string;
   resolvedAt?: string;

@@ -330,7 +330,18 @@ for (const reply of ['mismatch', 'unsupported'] as const) {
   });
 }
 
-for (const proof of ['none', 'session', 'generation', 'relative', 'path', 'size'] as const) {
+test('restart without an old receipt requires fresh matching content twice before reuse', async () => {
+  const f = await fixture({proof:'none'});
+  try {
+    const task = f.build(); await task.run();
+    assert.equal(task.result?.disposition,'resumed_current_session');
+    assert.deepEqual(f.remote.hashReads,['/target/v.mp4','/target/v.mp4']);
+    assert.deepEqual(f.remote.puts,[]);
+    assert.equal(f.sessions.getFile(f.session.id,'v.mp4')?.putAcceptedAt,undefined);
+  } finally {await f.close();}
+});
+
+for (const proof of ['session', 'generation', 'relative', 'path', 'size'] as const) {
   test(`a proof for another upload cannot authorize ordinary restart recovery: ${proof}`, async () => {
     const f = await fixture({proof});
     try {

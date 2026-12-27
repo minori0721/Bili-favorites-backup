@@ -884,6 +884,7 @@ function getModals() {
         <div id="recoveryIssuesSummary" class="recovery-issues-summary" aria-live="polite"></div>
         <button id="closeRecoveryIssuesBtn" class="recovery-issues-close" type="button" aria-label="关闭待处理问题" title="关闭">×</button>
       </header>
+      <details id="archiveOrganization" hidden></details>
       <div id="recoveryIssuesStatus" class="recovery-issues-status" role="alert" hidden>
         <span id="recoveryIssuesStatusMessage" class="recovery-issues-status-message"></span>
         <button id="recoveryIssuesRetryBtn" type="button">重试</button>

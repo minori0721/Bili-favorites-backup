@@ -1,3 +1,4 @@
+import { createOrganizationPanel } from './archive-organization.js';
 import { isRecord } from '../../../../shared/api/value.js';
 import { parseRecoveryIssue, parseRecoverySummary, type RecoveryIssue, type RecoveryAction } from '../../../../shared/api/recovery-issues.js';
 import type { ApiClient } from '../../shared/api.js';
@@ -16,6 +17,7 @@ interface Options {
   openStorageSettings():Promise<void>;
 }
 export function createRecoveryCenter({root: document, api, queueSnapshots, mediaRetry, confirmAction, formatBytes, formatDateTime, copyTextToClipboard, showToast, openModal, closeModal, boardActive,openStorageSettings}: Options) {
+  const organization = createOrganizationPanel(document,api,confirmAction,formatBytes,formatDateTime,showToast);
   const elements = {
     recoveryIssuesBtn: requireElement(document, '#recoveryIssuesBtn', HTMLButtonElement),
     recoveryIssuesDetail: requireElement(document, '#recoveryIssuesDetail', HTMLElement),
@@ -397,7 +399,7 @@ export function createRecoveryCenter({root: document, api, queueSnapshots, media
         const confirmed = await confirmAction({
           title:'停止本次尝试',
           message:'结束当前恢复尝试并从待处理中心移除。',
-          detail:'只停止自动执行，不删除本地文件或远端文件。当前仍存在的文件会继续占用空间，当前尝试的文件不会自动用于播放。',
+          detail:'停止时不删除本地文件或远端文件。与正式归档一致的候选副本经核验后保留 7 天，可在归档整理中取消清理。不同内容会保留。',
           confirmText:'停止本次尝试',
           danger:true,
           trigger,
@@ -428,8 +430,8 @@ export function createRecoveryCenter({root: document, api, queueSnapshots, media
             ? '将已验证的新候选设为这个收藏来源的当前可播放归档。'
             : '继续使用SQLite中记录的现有归档证明。',
           detail:useCandidate
-            ? '正式旧路径不会移动或删除，候选文件也不会依赖MOVE。'
-            : '独立候选目录仍会保留，系统不会自动删除其中的文件。',
+            ? '正式旧路径不会移动或删除。先从候选目录播放，空闲时尝试整理到正式目录。重复副本经核验后保留 7 天。'
+            : '不同内容会保留。与原归档完全相同的候选副本经核验后保留 7 天。',
           confirmText:useCandidate ? '采用候选' : '保留现有',
           danger:false,
           trigger,
@@ -683,6 +685,7 @@ export function createRecoveryCenter({root: document, api, queueSnapshots, media
       recoveryIssueState.focusId = focusId || null;
       document.querySelector<HTMLElement>('.recovery-issues-shell')?.classList.remove('show-detail');
       openModal('recoveryIssuesModal', trigger);
+      void organization.refresh();
       renderRecoveryIssueCenter();
       void refreshRecoveryIssues();
     }
@@ -709,6 +712,7 @@ export function createRecoveryCenter({root: document, api, queueSnapshots, media
   }
   function deactivate() {
     lifecycleGeneration++;
+    organization.close();
     recoveryIssueState.controller?.abort(); recoveryIssueState.controller = null;
     recoveryIssueRequestInFlight = false; recoveryIssueState.token++;
     for (const controller of actionRequests) controller.abort();

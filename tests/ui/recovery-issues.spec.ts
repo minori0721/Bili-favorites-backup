@@ -471,3 +471,36 @@ test('permission denial after quota shows current cause and no upload shortcuts'
   await expect(detail.getByRole('button',{name:'检查存储配置'})).toBeVisible();
   await expect(detail.getByRole('button',{name:/续传|继续现有|生成隔离/})).toHaveCount(0);
 });
+
+test("archive cleanup needs the correct BV and can be cancelled within grace",async({page,browserProblems})=>{
+  void browserProblems;
+  const bvid='BV17x411w7KC';
+  const item={bvid,folder:'测试收藏夹',selected:false,files:16,bytes:4096,note:''};
+  const actions:string[]=[];
+  await page.route('**/api/archive-organization**',async route=>{
+    const request=route.request();
+    if (request.method()==='POST') {
+      const payload=request.postDataJSON();
+      if(payload.action==='discard') expect(payload.confirmation).toBe(bvid);
+      actions.push(payload.action);
+    }
+    const data=actions.length>1?[]:[{...item,id:(actions.length?'b':'a').repeat(64),
+      phase:actions.length?'grace':'ready',due:actions.length?Date.now()+604800000:0}];
+    await route.fulfill({json:{success:true,data}});
+  });
+  await openRecoveryCenter(page);
+  const panel=page.locator('#archiveOrganization');
+  await panel.locator('summary').click();
+  await panel.getByRole('button',{name:'放弃候选'}).click();
+  const confirm=page.locator('#confirmActionOkBtn');
+  await page.locator('#confirmActionInput').fill('wrong');
+  await expect(confirm).toBeDisabled();
+  await page.locator('#confirmActionInput').fill(bvid);
+  await confirm.click();
+  await expect(panel).toContainText('待清理候选副本');
+  await panel.getByRole('button',{name:'保留副本'}).click();
+  await confirm.click();
+  await expect(panel).toBeHidden();
+  expect(actions).toEqual(['discard','cancel']);
+  await expect(page.locator('.recovery-issue-row')).toHaveCount(1);
+});

@@ -79,6 +79,32 @@ export function restoreExistingArchiveProof(ctx: Context,
   return true;
 }
 
+// Relocation only changes paths. Keep playback metadata, verification schedules
+// and any other relation currently supplying the aggregate video.
+export function relocateCandidate(ctx: Context, bvid: string, userId: string, mediaId: number,
+  source: string, target: string, before: RemoteFileRecord[], after: RemoteFileRecord[]) {
+  const entry = ctx.state.videos?.[bvid];
+  const relation = ctx.getRelation(userId, mediaId, bvid);
+  if (!entry || !relation || relation.remotePath !== source || before.length !== after.length) return false;
+  function remap(files?: RemoteFileRecord[]) {
+    if (!files?.length || files.length !== before.length) throw new Error('归档文件列表已变化');
+    return files.map(file=>{
+      const index = before.findIndex(f=>f.path === file.path && f.size === file.size);
+      if (index < 0) throw new Error('归档文件已变化');
+      return {...file, name:after[index].name, path:after[index].path};
+    });
+  }
+  const updated = remap(relation.remoteFiles);
+  if (entry.remotePath === source) {
+    entry.remoteFiles = remap(entry.remoteFiles);
+    entry.remotePath = target;
+  }
+  relation.remoteFiles = updated;
+  relation.remotePath = target;
+  ctx.save();
+  return true;
+}
+
 export function recordRemoteConflictCandidate(ctx: Context,
   bvid: string,
   userId: string | undefined,

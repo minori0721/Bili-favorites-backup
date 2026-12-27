@@ -5,9 +5,9 @@ import { isRecord } from './shared/api/value.js';
 export interface RemoteFileContent { size: number; md5: string; }
 export type RemoteContentReader = (remotePath: string) => Promise<RemoteFileContent | null>;
 
-/** A recovery attempt owns its short-lived login; fresh uploads do not call this API. */
-export function createRemoteContentReader(config: Pick<AppConfig, 'alistUrl' | 'alistUsername' | 'alistPassword'>,
-  request: typeof fetch = fetch): RemoteContentReader {
+/** Each check owns its login. Targets confirmed absent need no content request. */
+export function createStorageInspection(config: Pick<AppConfig, 'alistUrl' | 'alistUsername' | 'alistPassword'>,
+  request: typeof fetch = fetch) {
   const base = parseStorageBaseUrl(config.alistUrl);
   const prefix = base.pathname.replace(/\/dav\/?$/i, '').replace(/\/+$/, '');
   let token: Promise<string> | undefined;
@@ -36,7 +36,7 @@ export function createRemoteContentReader(config: Pick<AppConfig, 'alistUrl' | '
     if (!result || result.code !== 200 || !isRecord(result.data) || typeof result.data.token !== 'string' || !result.data.token) throw failure(401);
     return result.data.token;
   }
-  return async remotePath => {
+  const read: RemoteContentReader = async remotePath => {
     let result = await post('fs/get', { path: remotePath, password: '' }, token ? await token : undefined);
     if (result && [401, 403].includes(result.code) && !token) {
       token = login();
@@ -48,12 +48,27 @@ export function createRemoteContentReader(config: Pick<AppConfig, 'alistUrl' | '
     const data = result.data;
     if (typeof data.size !== 'number' || !Number.isSafeInteger(data.size) || data.size <= 0
       || typeof data.name !== 'string' || data.name !== remotePath.slice(remotePath.lastIndexOf('/') + 1) || data.is_dir !== false) throw failure(502);
-    if (data.hash_info == null) return null;
-    let hashes: unknown = data.hash_info;
+    let hashes: unknown = data.hash_info ?? data.hashinfo;
+    if (hashes == null || hashes === '' || hashes === 'null') return null;
     if (typeof hashes === 'string') { try { hashes = JSON.parse(hashes); } catch { throw failure(502); } }
     if (!isRecord(hashes)) throw failure(502);
     if (hashes.md5 === undefined || hashes.md5 === '') return null;
     if (typeof hashes.md5 !== 'string' || !/^[a-f0-9]{32}$/i.test(hashes.md5)) throw failure(502);
     return { size: data.size, md5: hashes.md5.toLowerCase() };
   };
+
+  async function authenticated(endpoint: 'fs/list' | 'fs/remove_empty_directory', body: object, guard: () => void) {
+    token ??= login();
+    const auth = await token;
+    guard();
+    const response = await post(endpoint,body,auth);
+    if (response?.code !== 200) throw failure(response?.code || 503);
+    return response.data;
+  }
+  return {read, authenticated};
+}
+
+export function createRemoteContentReader(config: Pick<AppConfig, 'alistUrl' | 'alistUsername' | 'alistPassword'>,
+  request: typeof fetch = fetch): RemoteContentReader {
+  return createStorageInspection(config, request).read;
 }

@@ -873,6 +873,14 @@
       "rebind": "destroy releases the old controller resources; a new controller receives fresh DOM and transport dependencies"
     },
     {
+      "module": "web/client/features/task-center/archive-organization.ts",
+      "ownerSymbol": "createOrganizationPanel",
+      "resourceSymbols": ["generation"],
+      "stop": "close clears the panel and invalidates outstanding requests",
+      "lateCallback": "generation checks reject results after closure or refresh",
+      "rebind": "refresh replaces detached rows and their listeners"
+    },
+    {
       "module": "web/client/features/task-center/recovery-center.ts",
       "ownerSymbol": "createRecoveryCenter",
       "resourceSymbols": [

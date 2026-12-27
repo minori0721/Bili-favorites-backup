@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { fileDigest, sameLocalFile as identical } from '../upload-reuse.js';
 import { contentProofForFile, decodeUploadContentProof } from '../upload-content-proof.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,32 +25,15 @@ export function canResumePartialUpload(job: PersistentJobRecord,
 type Session = NonNullable<ReturnType<TransferSessionRepository['get']>>;
 type Files = ReturnType<TransferSessionRepository['listFiles']>;
 
-function identical(a: fs.Stats, b: fs.Stats) {
-  return a.dev === b.dev && a.ino === b.ino && a.size === b.size
-    && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs;
-}
-
 async function matchesFile(target: string, stat: fs.Stats, expected: string, full: boolean, active: () => boolean) {
   const handle = await fs.promises.open(target, 'r');
   try {
     if (!identical(stat, await handle.stat())) return false;
     let actual: string;
     if (full) {
-      const hash = createHash('md5');
-      const chunk = Buffer.allocUnsafe(512 * 1024);
-      let offset = 0;
-      let nextCheck = 0;
-      while (offset < stat.size) {
-        const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, stat.size - offset), offset);
-        if (!bytesRead) return false;
-        if (offset >= nextCheck) {
-          if (!active()) return false;
-          nextCheck = offset + 16 * 1024 * 1024;
-        }
-        hash.update(chunk.subarray(0, bytesRead));
-        offset += bytesRead;
-      }
-      actual = hash.digest('hex');
+      const digest = await fileDigest(handle, stat.size, active);
+      if (!digest) return false;
+      actual = digest;
     } else {
       actual = await sampleMediaHash(handle, stat.size);
     }

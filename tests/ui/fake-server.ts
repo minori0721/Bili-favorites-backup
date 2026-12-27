@@ -532,6 +532,7 @@ app.post('/api/storage/cleanup',async(request,response,next)=>{
     response.json(ok({results:items.map(item=>({key:item.key,label:item.label,ok:true,note:item.key==='state'?'隔离 SQLite 业务状态已清空':'磁盘文件仅模拟；未访问用户数据'}))}));
   }catch(error){next(error);}
 });
+app.get("/api/archive-organization", (_request, response) => { response.json(ok([])); });
 app.get("/api/queue/state", (_request, response) => {
   const manualWaitQueue = state.queueBoardMode === "manual_wait";
   const mediaRetryQueue = state.queueBoardMode === "media_retry";

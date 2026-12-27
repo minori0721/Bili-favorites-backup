@@ -1972,3 +1972,33 @@ for (const status of [400,422]) test('WebDAV '+status+' with nested quota does n
     assert.equal(server.puts.length,1);
   } finally {await server.close();await removeTestDir(runtime);}
 });
+
+for (const mode of ['match','missing-hash','different','remote-change','local-change','timeout']) {
+  test('ordinary multipart ID-safe reuse: '+mode, async () => {
+    const runtime = await createTestDir('upload-reuse');
+    const body = Buffer.from('old-part');
+    const server = await startWebDavServer({ existingFiles: { '/dav/target/p1.mp4': body } });
+    const local = path.join(runtime,'p1.mp4');
+    let reads = 0;
+    try {
+      await fs.promises.writeFile(local,body);
+      await fs.promises.writeFile(path.join(runtime,'p2.mp4'),'new-part');
+      const work = uploadWithAList(runtime,'/target',testConfig({alistUrl:server.url}),{
+        files:['p1.mp4','p2.mp4'], verificationDelaysMs:[0], log:noopLog,
+        readRemoteContent: async target => {
+          assert.equal(target,'/target/p1.mp4');
+          reads++;
+          if (mode === 'missing-hash') return null;
+          if (mode === 'timeout') throw new Error('timeout');
+          if (mode === 'local-change' && reads === 2) await fs.promises.writeFile(local,'NEW-part');
+          const changed = mode === 'different' || (mode === 'remote-change' && reads === 2);
+          return {size:body.length,md5:createHash('md5').update(changed ? 'NEW-part' : body).digest('hex')};
+        },
+      });
+      if (mode === 'match') assert.ok((await work).allVerified);
+      else await assert.rejects(work);
+      assert.equal(server.puts.length,['match','remote-change','local-change'].includes(mode)?1:0);
+      assert.equal(server.moves.length,0);
+    } finally {await server.close();await removeTestDir(runtime);}
+  });
+}

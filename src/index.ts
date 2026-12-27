@@ -1,3 +1,5 @@
+import { createArchiveOrganizer } from './archive-organizer.js';
+import { createOrganizationRouter } from './http/archive-organization.js';
 import { TvQrcodeLogin } from "@renmu/bili-api";
 import express from "express";
 import crypto from "node:crypto";
@@ -419,6 +421,17 @@ const playbackService = createPlaybackService({
   users: userStore, isKnownOwner: id => archiveDeletion.isKnownOwner(id),
   updateMetadata: (userId, mediaId, fileId, metadata) => stateManager.updatePlaybackMediaMetadata(userId, mediaId, fileId, metadata),
 });
+let playing = 0;
+app.use('/api/users/:id/favorites/:mediaId/playback/files/:fileId',(_req,res,next)=>{
+  playing++;
+  res.once('close',()=>{playing--;});
+  next();
+});
+const organizer = createArchiveOrganizer({
+  state:stateManager,config:()=>configStore.get(),now:Date.now,playing:()=>playing>0,
+  locked:work=>scheduler.withCleanupLock(work),
+});
+app.use(createOrganizationRouter(organizer,asyncHandler));
 app.use(createPlaybackRouter({boundary: asyncHandler, service: playbackService}));
 
 app.use(createUnavailableRouter({boundary: asyncHandler, service: createUnavailableService({users: userStore, state: stateManager})}));
@@ -582,10 +595,18 @@ if (process.env.NODE_ENV !== "test") {
     }
     console.log(`[Runtime] BFB ${appInfo.versionLabel}; BBDown release ${BBDOWN_BUILD_INFO.release}; source commit ${BBDOWN_SOURCE_COMMIT}; FFmpeg ${process.env.FFMPEG_VERSION || "system"}; aria2 resume enabled`);
   });
+  const sweepCandidates = () => {
+    void importMaintenance.run(()=>organizer.sweep()).catch(()=>console.warn('[Archive] Organization check deferred'));
+  };
+  const firstSweep = setTimeout(sweepCandidates, 5 * 60_000);
+  const sweepTimer = setInterval(sweepCandidates, 60 * 60_000);
   let shuttingDown = false;
   const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearTimeout(firstSweep);
+    clearInterval(sweepTimer);
+    organizer.stop();
     memoryObservation.stop();
     console.log(`[Shutdown] ${signal}: stopping scheduler and active downloads`);
     startupLifecycle.stop();

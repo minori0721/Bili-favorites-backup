@@ -1,3 +1,4 @@
+import { remoteStorageIdentity } from '../remote-storage.js';
 import { buildLocalCleanupPlan } from './local-cleanup-plan.js';
 import { buildRecoveryReplacementPlans } from './recovery-replacement.js';
 import { UploadTask, QualityUpgradeUploadReplaceTask, QualityUpgradeReplaceTask, QualityUpgradeCleanupTask, type EncodingRetryContext } from '../tasks.js';
@@ -125,6 +126,7 @@ export function createUploadCompletionHandler(dependencies: Dependencies) {
         const summary = `检测到远端冲突，新文件已安全上传到独立候选目录；正式旧路径未移动、覆盖或删除`;
         deps.stateManager.recordRemoteConflictCandidate(task.bvid, task.userId, task.mediaId, {
           id: candidate.id,
+          organization: {storage: remoteStorageIdentity(task.config), phase: 'ready', hashes: [], due: 0},
           originalRemotePath: candidate.originalRemotePath,
           candidateRemotePath: candidate.candidateRemotePath,
           reasonCode: candidate.reasonCode,
