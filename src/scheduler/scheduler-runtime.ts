@@ -496,7 +496,8 @@ export class SchedulerRuntime implements SchedulerControl {
       log: message => console.log(message),
     });
     this.localCleanup = createLocalCleanup({
-      storage: createLocalCleanupStorage(this.stateManager),
+      storage: createLocalCleanupStorage(this.stateManager), reviewState:this.stateManager,
+      reviewIdle:()=>!this.hasRunningTransferTasks()&&!this.syncWorkflow.isBusy(),
       canRun: () => this.runtime.accepting && !this.maintenance.isAnyLocked(),
       generation: () => this.runtime.generation, now: () => this.now(), schedule: dependencies.scheduleTimer,
       config: this.configStore, state: this.stateManager, jobs: this.jobStore, transfers: this.transferSessions,
@@ -901,7 +902,7 @@ export class SchedulerRuntime implements SchedulerControl {
       localCache: () => this.localCapacity.view(),
       uploadHealth: () => this.transferRuntime.circuit.getSnapshot(),
       downloadApiHealth: () => this.downloadAdmission.getSnapshot(),
-      downloadRecovery: () => this.localCapacity.recovery,
+      downloadRecovery: () => ({...this.localCapacity.recovery,cleanup:this.localCleanup.summary()}),
       recoverySnapshot: () => this.recoveryWorkflow.getRecoveryIssueSnapshot(),
       maintenanceSnapshot: () => this.maintenance.snapshot(),
     });

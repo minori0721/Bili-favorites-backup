@@ -81,6 +81,7 @@ export function createQueueStatusView(dependencies:{root:Document;formatDateTime
       const host = parent.parentElement || parent;
       let el = host.querySelector<HTMLElement>('[data-local-cache-status="1"]');
       const hasRecovery = recovery && (
+        Number(recovery.retainedBytes || 0)>0 || Object.values(recovery.cleanup||{}).some(Boolean) ||
         Number(recovery.resumableSessions || 0) > 0 ||
         Number(recovery.legacyDirectories || 0) > 0 ||
         Number(recovery.cleanupEligibleBytes || 0) > 0
@@ -98,18 +99,31 @@ export function createQueueStatusView(dependencies:{root:Document;formatDateTime
       const used = formatBytes(Number(localCache?.usedBytes || 0));
       const limitBytes = Number(localCache?.limitBytes || 0);
       const limit = limitBytes > 0 ? formatBytes(limitBytes) : '未设置上限';
+      const c=recovery?.cleanup;
+      const reasons=c?[
+        ['等待上传',c.upload],['待清理复核',c.pending],['受保护',c.protected],
+        ['文件变化',c.changed],['等待网盘复核',c.remote],['清理异常',c.error],
+      ].filter(([,n])=>n).map(([label,n])=>label+' '+n+' 项').join('，'):'';
       const resumeText = recovery
-        ? ' 可续传 ' + Number(recovery.resumableSessions || 0) + ' 项，已保留 ' + formatBytes(Number(recovery.retainedBytes || 0)) +
-          '；旧缓存 ' + Number(recovery.legacyDirectories || 0) + ' 项，待清理残片 ' + formatBytes(Number(recovery.cleanupEligibleBytes || 0)) + '。'
+        ? (recovery.resumableSessions?'可续传 '+recovery.resumableSessions+' 项。':'') +
+          (reasons?reasons+'。':'') +
+          (recovery.legacyDirectories?'旧缓存 '+recovery.legacyDirectories+' 项。':'') +
+          (recovery.cleanupEligibleBytes?'待清理残片 '+formatBytes(recovery.cleanupEligibleBytes)+'。':'')
         : '';
       const chargingText = Number(chargingAccess?.pending || 0) > 0
         ? ' 充电待检查 ' + Number(chargingAccess?.pending || 0) + ' 项' +
           (chargingAccess?.nextCheckAt ? '，下次检查 ' + formatDateTime(chargingAccess.nextCheckAt) : '') + '。'
         : '';
       el.classList.toggle('paused', !!localCache?.paused);
-      el.textContent = localCache?.paused
-        ? '下载暂停：本地缓存 ' + used + ' / ' + limit + '，已预留 ' + formatBytes(Number(localCache?.reserveBytes || 0)) + ' 安全空间；上传队列不受影响。' + resumeText + chargingText
-        : '本地缓存：' + used + ' / ' + limit + (limitBytes > 0 ? '，安全预留 ' + formatBytes(Number(localCache?.reserveBytes || 0)) : '') + '。' + resumeText + chargingText;
+      const capacity = localCache?.paused
+        ? '下载暂停：本地缓存 ' + used + ' / ' + limit + '，已预留 ' + formatBytes(Number(localCache?.reserveBytes || 0)) + ' 安全空间，上传队列不受影响。'
+        : '本地缓存：' + used + ' / ' + limit + (limitBytes > 0 ? '，安全预留 ' + formatBytes(Number(localCache?.reserveBytes || 0)) : '') + '。';
+      const lines=[capacity,resumeText,chargingText].filter(Boolean);
+      el.replaceChildren(...lines.map(line=>{
+        const block=document.createElement('div');
+        block.textContent=line.trim();
+        return block;
+      }));
     }
 
     function renderUploadHealthStatus(parent: HTMLElement, uploadHealth: QueueStatus['uploadHealth']) {

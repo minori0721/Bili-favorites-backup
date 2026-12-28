@@ -30,6 +30,7 @@ export function parseQueueStatus(value: unknown) {
   if (typeof scheduler.status !== 'string' || !scheduler.status) throw new ResponseFormatError('任务中心缺少调度状态');
   const cache=data.localCache == null ? null : object(data.localCache);
   const downloads=data.downloadRecovery == null ? null : object(data.downloadRecovery);
+  const cleanup=downloads?.cleanup==null ? null : object(downloads.cleanup);
   const charging=data.chargingAccess == null ? null : object(data.chargingAccess);
   const upload=data.uploadHealth == null ? null : object(data.uploadHealth);
   const api=data.downloadApiHealth == null ? null : object(data.downloadApiHealth);
@@ -48,7 +49,10 @@ export function parseQueueStatus(value: unknown) {
       accountCooldown:accountCooldown ? {count:accountCooldown.count as number,earliestUntil:accountCooldown.earliestUntil as number,userName:text(accountCooldown.userName)} : null,
       maintenance:maintenance ? {kind:text(maintenance.kind),status:text(maintenance.status)} : null},
     localCache:cache ? {limitBytes:count(cache.limitBytes),usedBytes:count(cache.usedBytes),reserveBytes:count(cache.reserveBytes),paused:flag(cache.paused)} : null,
-    downloadRecovery:downloads ? {resumableSessions:count(downloads.resumableSessions),legacyDirectories:count(downloads.legacyDirectories),cleanupEligibleBytes:count(downloads.cleanupEligibleBytes),retainedBytes:count(downloads.retainedBytes)} : null,
+    downloadRecovery:downloads ? {
+      cleanup:cleanup?{upload:count(cleanup.upload),pending:count(cleanup.pending),protected:count(cleanup.protected),
+        remote:count(cleanup.remote),changed:count(cleanup.changed),error:count(cleanup.error)}:null,
+      resumableSessions:count(downloads.resumableSessions),legacyDirectories:count(downloads.legacyDirectories),cleanupEligibleBytes:count(downloads.cleanupEligibleBytes),retainedBytes:count(downloads.retainedBytes)} : null,
     chargingAccess:charging ? {pending:count(charging.pending),nextCheckAt:time(charging.nextCheckAt)} : null,
     uploadHealth:upload ? {state:text(upload.state),reason:text(upload.reason),retryAt:time(upload.retryAt)} : null,
     downloadApiHealth:api ? {state:text(api.state),activeMode:text(api.activeMode),probeBvid:text(api.probeBvid),retryAt:time(api.retryAt)} : null,

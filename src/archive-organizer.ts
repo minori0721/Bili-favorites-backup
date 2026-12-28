@@ -10,6 +10,16 @@ import { archiveStorage, type ArchiveStorage } from './archive-organizer-storage
 
 class OrganizationError extends Error {}
 const day = 86400000;
+const shortWaitMs = 10 * 60_000;
+
+// Legacy plans stored only the deadline. Count elapsed time once, including
+// downtime, without rewriting records or shortening an explicit discard.
+function dueAt(plan: ArchiveOrganization) {
+  if (plan.shortWait || plan.due <= 0) return plan.due;
+  if (plan.phase === 'empty') return plan.due - day + shortWaitMs;
+  if (plan.phase === 'grace' && !plan.discard) return plan.due - 7 * day + shortWaitMs;
+  return plan.due;
+}
 type Candidate = RemoteConflictCandidateRecord;
 type Action = 'organize' | 'alternate' | 'discard' | 'cancel';
 interface Dependencies {
@@ -26,7 +36,7 @@ function revision(r: FavoriteRelation, c: Candidate) {
   return createHash('sha256').update(JSON.stringify([r.userId,r.mediaId,r.bvid,r.remotePath,
     r.backupStatus,files(r.remoteFiles),c.id,c.createdAt,c.resolution,c.resolvedAt,
     c.originalRemotePath,c.candidateRemotePath,files(c.files),plan?.storage,plan?.phase,
-    plan?.due,plan?.hashes,plan?.alternate,plan?.discard,plan?.retained])).digest('hex');
+    plan?.due,plan?.shortWait,plan?.hashes,plan?.alternate,plan?.discard,plan?.retained])).digest('hex');
 }
 
 function retainedProof(files: RemoteFileRecord[], hashes: string[]) {
@@ -61,6 +71,7 @@ function targets(c: Candidate, alternate: boolean) {
 export function createArchiveOrganizer(deps: Dependencies) {
   const {state} = deps;
   const messages = new Map<string,string>();
+  const retryAfter = new Map<string,number>();
   let busy = false;
   let cursor = 0;
   let stopped = false;
@@ -76,7 +87,7 @@ export function createArchiveOrganizer(deps: Dependencies) {
     return records().map(({candidate:c,relation:r,id})=>{
       const phase = c.organization?.phase || 'ready';
       return {id,bvid:r.bvid,folder:r.folderTitle,phase,selected:c.resolution === 'selected_candidate',
-        due:c.organization?.due || 0,files:c.files.length,bytes:c.files.reduce((n,f)=>n+(f.size || 0),0),
+        due:c.organization ? dueAt(c.organization) : 0,files:c.files.length,bytes:c.files.reduce((n,f)=>n+(f.size || 0),0),
         note:messages.get(c.id) || (!c.organization?'旧版记录，请确认当前存储与原存储一致':'')};
     });
   }
@@ -131,7 +142,7 @@ export function createArchiveOrganizer(deps: Dependencies) {
       stamp = revision(r,{...c,organization:next});
     }
     current();
-    if (plan.due > deps.now()) throw new OrganizationError('仍在保留期');
+    if (dueAt(plan) > deps.now()) throw new OrganizationError('仍在保留期');
     if (plan.phase === 'empty') {
       if (plan.due <= 0) throw new OrganizationError('缺少空目录复核时间');
       unused();
@@ -139,7 +150,7 @@ export function createArchiveOrganizer(deps: Dependencies) {
       if ((await io.list(parent)).has(c.id)) {
         if ((await io.list(dir)).size) throw new OrganizationError('目录中有其他文件');
         const siblings = records().filter(({candidate:x})=>x.originalRemotePath===c.originalRemotePath
-          && x.organization?.phase==='empty' && x.organization.storage===storage && x.organization.due>0 && x.organization.due<=deps.now());
+          && x.organization?.phase==='empty' && x.organization.storage===storage && x.organization.due>0 && dueAt(x.organization)<=deps.now());
         const guard = ()=>{
           unused();
           for (const {candidate:x,relation:owner,id:expected} of siblings) {
@@ -209,7 +220,7 @@ export function createArchiveOrganizer(deps: Dependencies) {
         await io.remove(file.path,proof,file.size!,unused);
       }
       if ((await io.list(dir)).size) throw new OrganizationError('仍有文件，保留目录');
-      save({...plan,phase:'empty',due:deps.now()+day});
+      save({...plan,phase:'empty',shortWait:true,due:deps.now()+shortWaitMs});
       return;
     }
     if (source.size !== count) throw new OrganizationError('候选文件不完整');
@@ -223,7 +234,8 @@ export function createArchiveOrganizer(deps: Dependencies) {
       const duplicate = proofs.every((hash,i)=>active.some((f,j)=>f.name===c.files[i].name
         && f.size===c.files[i].size && retained[j]===hash));
       if (!duplicate && action !== 'discard') throw new OrganizationError('候选内容与现有归档不同，需手动确认');
-      save({...plan,phase:'grace',hashes:proofs,discard:!duplicate,retained:retainedProof(active,retained),due:deps.now()+7*day});
+      save({...plan,phase:'grace',hashes:proofs,discard:!duplicate,retained:retainedProof(active,retained),
+        shortWait:duplicate,due:deps.now()+(duplicate ? shortWaitMs : 7*day)});
       return;
     }
     if (action === 'discard' || r.remotePath !== dir || !sameGroup(active,c.files))
@@ -251,7 +263,7 @@ export function createArchiveOrganizer(deps: Dependencies) {
     if (JSON.stringify(await hashes(output))!==JSON.stringify(proofs)
       || JSON.stringify(await hashes(c.files))!==JSON.stringify(proofs)) throw new OrganizationError('切换前文件发生变化');
     if (deps.playing()) throw new OrganizationError('正在播放，稍后切换');
-    save({...plan,phase:'grace',retained:retainedProof(output,proofs),due:deps.now()+7*day},output);
+    save({...plan,phase:'grace',retained:retainedProof(output,proofs),shortWait:true,due:deps.now()+shortWaitMs},output);
   }
   async function run(id:string,action:Action='organize',automatic=false) {
     if (stopped || busy) throw new OrganizationError('已有整理任务');
@@ -260,7 +272,7 @@ export function createArchiveOrganizer(deps: Dependencies) {
     try {
       if (action==='cancel') await execute(id,action,automatic);
       else await deps.locked(()=>execute(id,action,automatic));
-      if (row) messages.delete(row.candidate.id);
+      if (row) { messages.delete(row.candidate.id); retryAfter.delete(id); }
     } catch(error) {
       if (row) messages.set(row.candidate.id, error instanceof OrganizationError ? error.message
         : '整理未完成，请检查存储权限、指纹支持或关联任务后重试');
@@ -269,7 +281,10 @@ export function createArchiveOrganizer(deps: Dependencies) {
   }
   return {list,run,stop(){stopped=true;},async sweep(){
     if (busy) return;
-    const pending=records().filter(x=>x.candidate.organization && x.candidate.organization.due<=deps.now());
+    const now=deps.now();
+    for (const [id,until] of retryAfter) if (until<=now) retryAfter.delete(id);
+    const pending=records().filter(({candidate,id})=>candidate.organization
+      && dueAt(candidate.organization)<=now && !retryAfter.has(id));
     if (!pending.length) return;
     cursor %= pending.length;
     const batch = pending.slice(cursor).concat(pending.slice(0,cursor)).slice(0,3);
@@ -277,7 +292,10 @@ export function createArchiveOrganizer(deps: Dependencies) {
     for (const item of batch) {
       if (stopped) break;
       try { await run(item.id,'organize',true); }
-      catch { console.warn('[Archive] Deferred candidate organization',item.relation.bvid); }
+      catch {
+        retryAfter.set(item.id,deps.now()+60*60_000);
+        console.warn('[Archive] Deferred candidate organization',item.relation.bvid);
+      }
     }
   }};
 }

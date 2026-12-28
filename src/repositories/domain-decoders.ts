@@ -344,10 +344,11 @@ function decodeOrganization(value: unknown, context: string): NonNullable<Remote
     || !Array.isArray(row.hashes) || !row.hashes.every(x => typeof x === 'string' && /^[a-f0-9]{32}$/.test(x))
     || typeof row.due !== 'number' || !Number.isSafeInteger(row.due) || row.due < 0
     || (row.retained !== undefined && (typeof row.retained !== 'string' || !/^[a-f0-9]{64}$/.test(row.retained)))
+    || (row.shortWait !== undefined && typeof row.shortWait !== 'boolean')
     || (row.discard !== undefined && typeof row.discard !== 'boolean')
     || (row.alternate !== undefined && typeof row.alternate !== 'boolean'))
     throw new PersistedDomainDecodeError(context, 'invalid archive organization');
-  return {storage: row.storage, phase, hashes: row.hashes, due: row.due, alternate: row.alternate, discard: row.discard, retained: row.retained};
+  return {storage: row.storage, phase, hashes: row.hashes, due: row.due, shortWait: row.shortWait, alternate: row.alternate, discard: row.discard, retained: row.retained};
 }
 
 function decodeConflictCandidate(value: unknown, context: string): RemoteConflictCandidateRecord {

@@ -21,6 +21,7 @@
     .scheduler-status-grid { display:grid; gap:6px 14px; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); margin-top:10px; color:var(--muted); }
     .scheduler-status-grid strong { color:var(--ink); }
     .local-cache-status { border:1px solid var(--border); border-radius:14px; padding:10px 12px; margin:0 0 10px; background:var(--surface); font-size:12px; color:var(--muted); }
+    .local-cache-status>div+div { margin-top:4px; line-height:1.55; }
     .local-cache-status.paused { border-color:#FFB74D; background:#FFF8E1; color:#8D6E00; }
     .upload-health-status { border:1px solid #D9A3A3; border-radius:14px; padding:10px 12px; margin:0 0 10px; background:#FFF1F1; font-size:12px; color:#8E3434; }
     .download-api-health-status { border:1px solid #DEB77C; border-radius:14px; padding:10px 12px; margin:0 0 10px; background:#FFF8E9; font-size:12px; color:#865411; }

@@ -1,3 +1,6 @@
+import {interruptedReviews,reviewReceipt} from '../repositories/cache-review.js';
+import {reviewCache} from './cache-review.js';
+import {scheduleSystemTimer} from './runtime-timers.js';
 import type { createLocalCleanupStorage } from './local-cleanup-storage.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,6 +30,9 @@ function readCleanupManifest(localDir: string) {
 
 interface LocalCleanupDependencies {
     schedule?: ScheduleTimer;
+    reviewState?: StateManager;
+    reviewIdle?(): boolean;
+    reviewStorage?: Parameters<typeof reviewCache>[0]['storage'];
     canRun(): boolean;
     generation(): number;
     now(): number;
@@ -46,6 +52,91 @@ interface LocalCleanupDependencies {
 }
 /** Owns cleanup work, retry scheduling and authorization checks. Stores are rebound by the maintenance barrier. */
 export function createLocalCleanup(deps: LocalCleanupDependencies) {
+    let reviewTimer: (()=>void)|undefined;
+    const reviews=new Map<string,Awaited<ReturnType<typeof reviewCache>>|'pending'>();
+    let reviewQueue:string[]=[];
+    let reviewing=false;
+    function summary(){
+        const counts={upload:0,pending:0,protected:0,changed:0,remote:0,error:0};
+        for(const value of reviews.values()){
+            if(value==='busy'||value==='cleaned') continue;
+            counts[value]++;
+        }
+        return counts;
+    }
+    function queueReview(bvid:string){
+        if(!reviewQueue.includes(bvid))reviewQueue.push(bvid);
+        reviews.set(bvid,'pending');
+        if(!reviewing)return;
+        reviewTimer?.();
+        reviewTimer=undefined;
+        scheduleReview(3000);
+    }
+    function scheduleReview(delay:number){
+        const state=deps.reviewState;
+        if(!state||reviewTimer)return;
+        const generation=deps.generation();
+        const cancel=(deps.schedule||scheduleSystemTimer)(()=>{
+            if(reviewTimer!==cancel||generation!==deps.generation())return;
+            reviewTimer=undefined;
+            if(!deps.canRun()||reviewing||deps.reviewIdle?.()===false){scheduleReview(15000);return;}
+            if(!reviewQueue.length){
+                try{
+                    const names=fs.readdirSync(deps.tempRoot,{withFileTypes:true})
+                      .filter(e=>e.isDirectory()&&/^BV[A-Za-z0-9]{10}$/.test(e.name)).map(e=>e.name);
+                    const present=new Set([...names,...interruptedReviews(state)]);
+                    for(const name of reviews.keys())if(!present.has(name))reviews.delete(name);
+                    reviewQueue=[...present];
+                    for(const name of names)if(!reviews.has(name))reviews.set(name,'pending');
+                }catch(error){
+                    console.warn('[LocalCleanup] cache inspection deferred',safeErrorSummary(error));
+                    scheduleReview(60000);return;
+                }
+            }
+            const bv=reviewQueue.shift();
+            if(bv)requestSingleCleanup(bv,path.join(deps.tempRoot,bv));
+            scheduleReview(reviewQueue.length?3000:30*60000);
+        },delay,false);
+        reviewTimer=cancel;
+    }
+    async function review(bvid:string,dir:string,plans:LocalCleanupPlan[],generation:number){
+        if(!deps.reviewState||!/^BV[A-Za-z0-9]{10}$/.test(bvid)||dir!==path.join(deps.tempRoot,bvid))return;
+        if(!fs.existsSync(dir)&&!reviewReceipt(deps.reviewState,bvid).read()){reviews.delete(bvid);return;}
+        if(reviewing||deps.reviewIdle?.()===false){
+            queueReview(bvid);
+            if(!reviewing){
+                reviewTimer?.();
+                reviewTimer=undefined;
+                scheduleReview(15000);
+            }
+            return;
+        }
+        reviewing=true;
+        const current=()=>deps.canRun()&&generation===deps.generation()&&deps.reviewIdle?.()!==false;
+        const previous=reviews.get(bvid);
+        reviews.set(bvid,'pending');
+        try{
+            const outcome=await reviewCache({state:deps.reviewState,root:deps.tempRoot,config:()=>deps.config.get(),
+                current,storage:deps.reviewStorage},bvid,plans);
+            if(!current()){
+                if(deps.canRun()&&generation===deps.generation())queueReview(bvid);
+                return;
+            }
+            if(outcome==='cleaned'){reviews.delete(bvid);deps.refreshCapacity(true);return;}
+            reviews.set(bvid,outcome);
+            if(previous!==outcome&&outcome!=='upload'&&outcome!=='busy'){
+                logManager.push({timestamp:new Date(deps.now()).toISOString(),type:'system',level:'warn',bvid,
+                  summary:bvid+' 本地缓存已保留，'+({remote:'网盘文件或完整指纹暂不可用',changed:'文件内容或属性变化',protected:'存在保护标记或归档证明不完整',error:'本地检查异常'})[outcome],
+                  raw:'[LocalCleanup] review '+outcome,simpleVisible:true,debugVisible:true});
+            }
+        }catch(error){
+            if(current()){
+                reviews.set(bvid,'error');
+                console.warn('[LocalCleanup] cache review failed',bvid,safeErrorSummary(error));
+                deps.refreshCapacity(true);
+            }
+        }finally{reviewing=false;}
+    }
     let localCleanupRetryTimer: (() => void) | null = null;
     let localCleanupSweepPromise: Promise<void> | null = null;
     const localCleanupInFlight = new Map<string, Promise<void>>();
@@ -107,6 +198,7 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
     function startLocalCleanupSweep() {
         if (localCleanupSweepPromise || !deps.canRun())
             return;
+        scheduleReview(15000);
         localCleanupSweepPromise = (async () => {
             let cursor: import("../database.js").VerifiedLocalCleanupCursor | null = null;
             while (deps.canRun()) {
@@ -193,7 +285,8 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
         if (!deps.canRun() || !localDir)
             return;
         const cleanupPlans = deps.state.getLocalCleanupPlans(bvid, localDir);
-        if (cleanupPlans.length === 0) return;
+        if (cleanupPlans.length === 0 || (deps.reviewState && localDir===path.join(deps.tempRoot,bvid)
+            && reviewReceipt(deps.reviewState,bvid).read())) return review(bvid,localDir,cleanupPlans,generation);
         if (deps.jobs.hasActiveJobsForBvid(bvid) || deps.transfers.hasActiveForBvid(bvid)) throw localCleanupRetryableError();
         const directory = inspectDirectory(localDir);
         if (directory.kind === 'unsafe') return;
@@ -305,8 +398,16 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
                 if (Number(output.size) !== Number(planned.expectedSize))
                     return;
                 const localIdentity = await localFileIsValid(relativePath, Number(planned.expectedSize));
-                if (!localIdentity)
+                if (!localIdentity) {
+                    reviews.set(bvid,'changed');
                     return;
+                }
+                if (deps.reviewState && localIdentity !== 'missing'
+                    && (localIdentity.ctimeMs !== planned.expectedIdentity.ctimeMs
+                      || localIdentity.mtimeMs !== planned.expectedIdentity.mtimeMs
+                      || localIdentity.ino !== planned.expectedIdentity.ino || localIdentity.dev !== planned.expectedIdentity.dev)) {
+                    return review(bvid,localDir,cleanupPlans,generation);
+                }
                 const proofs = (proofByRelativePath.get(relativePath) || [])
                     .filter((file) => Number(file.size) === Number(planned.expectedSize) && planned.remotePaths.includes(file.path));
                 if (proofs.length === 0)
@@ -651,6 +752,7 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
             if (generation !== deps.generation())
                 return;
             if (isRecord(error) && error.localCleanupRetryable) {
+                if(deps.reviewState)reviews.set(bvid,'error');
                 scheduleLocalCleanupRetry(bvid, localDir, error);
             }
             else {
@@ -680,6 +782,7 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
             if (!current())
                 return;
             if (result.removedDirectory) {
+                for(const bv of bvids)reviews.delete(bv);
                 for (const [bvid, expected] of plans) {
                     if (expected.length) finishMissingDirectory(bvid, downloadDir, expected, directory.root, generation);
                     else {
@@ -727,6 +830,8 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
         }
     }
     function stop() {
+        reviewTimer?.();reviewTimer=undefined;
+        reviewQueue=[];
         if (localCleanupRetryTimer)
             localCleanupRetryTimer();
         localCleanupRetryTimer = null;
@@ -736,9 +841,10 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
             throw new Error('Local cleanup must drain before storage rebind');
         stop();
         localCleanupRetries.clear();
+        reviews.clear();
     }
     return {
-        startSweep: startLocalCleanupSweep, request: requestLocalCleanup,
+        summary, startSweep: startLocalCleanupSweep, request: requestLocalCleanup,
         preview: previewLocalArchiveRelease, release: requestLocalArchiveRelease,
         perform: performVerifiedLocalCleanup, stop, reset,
         get sweeping() { return Boolean(localCleanupSweepPromise); },

@@ -96,6 +96,7 @@ export interface ArchiveOrganization {
   phase: 'ready' | 'copying' | 'grace' | 'empty' | 'done';
   hashes: string[];
   due: number;
+  shortWait?: boolean;
   alternate?: boolean;
   discard?: boolean;
   retained?: string;

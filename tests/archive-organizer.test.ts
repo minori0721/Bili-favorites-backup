@@ -11,7 +11,7 @@ import type {ArchiveStorage} from '../src/archive-organizer-storage.js';
 import {createTestDir,removeTestDir,testConfig} from './helpers.js';
 
 const root='/backup/folder', dir=root+'/_conflicts/upload-1234', bv='BV17x411w7KC';
-const day=86400000;
+const day=86400000, tenMinutes=600000;
 const files=Array.from({length:16},(_,i)=>({name:'P'+(i+1)+'.mp4',size:4,path:dir+'/P'+(i+1)+'.mp4',verificationStatus:'verified' as const}));
 const formal=files.map(f=>({...f,path:root+'/'+f.name}));
 async function fixture(mode:'selected_candidate'|'kept_existing'|'abandoned'='selected_candidate', legacy=false) {
@@ -81,7 +81,7 @@ for (const n of [1,6,12]) test('restart after COPY '+n+' and interrupted cleanup
     assert.equal(f.remote.size,32);
     assert.equal(f.service().list()[0].phase,'grace');
     await assert.rejects(f.run(),/保留期/);
-    f.now+=7*day;
+    f.now+=tenMinutes;
     f.crashDelete=n;
     await assert.rejects(f.run(),/power loss/);
     f.restart();
@@ -89,7 +89,7 @@ for (const n of [1,6,12]) test('restart after COPY '+n+' and interrupted cleanup
     assert.equal(f.deletes,16);
     assert.equal(f.remote.size,16);
     assert.ok(!f.removed);
-    f.now+=day;
+    f.now+=tenMinutes;
     await f.service().sweep();
     assert.ok(f.removed);
     assert.equal(f.service().list().length,0);
@@ -141,7 +141,12 @@ for (const mode of ['abandoned','kept_existing'] as const) test(mode+' protects 
     await assert.rejects(f.run());
     assert.equal(f.deletes,0);
     await f.run('discard');
-    f.now+=7*day;
+    f.restart();
+    assert.equal(f.service().list()[0].due,f.now+7*day);
+    f.now+=7*day-1;
+    await f.service().sweep();
+    assert.equal(f.deletes,0);
+    f.now++;
     await f.run();
     assert.equal(f.deletes,16);
     assert.ok(formal.every(x=>f.remote.has(x.path)));
@@ -314,5 +319,55 @@ test('explicit discard stops when retained content changes during cleanup',async
     await assert.rejects(f.run());
     assert.equal(f.deletes,1);
     assert.ok(f.remote.has(files[1].path));
+  } finally {await f.close();}
+});
+
+for (const mode of ['selected_candidate','kept_existing'] as const) {
+  for (const legacy of [false,true]) test(mode+' duplicate and empty deadlines, legacy='+legacy,async()=>{
+    const f=await fixture(mode);
+    try {
+      await f.run();
+      for (const phase of ['grace','empty']) {
+        if (legacy) {
+          const candidate=f.refresh().remoteConflictCandidates![0];
+          const plan={...candidate.organization!,due:f.now+(phase==='grace'?7:1)*day};
+          delete plan.shortWait;
+          f.state().recordRemoteConflictCandidate(bv,'user',1,{...candidate,organization:plan});
+        }
+        f.restart();
+        const service=f.service();
+        assert.equal(service.list()[0].phase,phase);
+        assert.equal(service.list()[0].due,f.now+tenMinutes);
+        f.now+=tenMinutes-1;
+        await service.sweep();
+        await assert.rejects(f.run(),/保留期/);
+        assert.equal(f.deletes,phase==='grace'?0:16);
+        assert.equal(f.removed,false);
+        f.now++;
+        await service.sweep();
+        assert.equal(f.deletes,16);
+        assert.equal(f.removed,phase==='empty');
+        assert.ok(formal.every(x=>f.remote.has(x.path)));
+      }
+    } finally {await f.close();}
+  });
+}
+
+test('automatic review backs off after changed content and rechecks before removal',async()=>{
+  const f=await fixture();
+  try {
+    const service=f.service();
+    await f.run();
+    f.now+=tenMinutes;
+    f.remote.set(formal[15].path,'diff');
+    await service.sweep();
+    assert.equal(f.deletes,0);
+    f.remote.set(formal[15].path,'0015');
+    f.now+=3600000-1;
+    await service.sweep();
+    assert.equal(f.deletes,0);
+    f.now++;
+    await service.sweep();
+    assert.equal(f.deletes,16);
   } finally {await f.close();}
 });

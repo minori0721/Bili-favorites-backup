@@ -598,13 +598,11 @@ if (process.env.NODE_ENV !== "test") {
   const sweepCandidates = () => {
     void importMaintenance.run(()=>organizer.sweep()).catch(()=>console.warn('[Archive] Organization check deferred'));
   };
-  const firstSweep = setTimeout(sweepCandidates, 5 * 60_000);
-  const sweepTimer = setInterval(sweepCandidates, 60 * 60_000);
+  const sweepTimer = setInterval(sweepCandidates, 5 * 60_000);
   let shuttingDown = false;
   const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    clearTimeout(firstSweep);
     clearInterval(sweepTimer);
     organizer.stop();
     memoryObservation.stop();

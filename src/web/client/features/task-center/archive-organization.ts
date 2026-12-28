@@ -47,11 +47,11 @@ export function createOrganizationPanel(root:Document,api:ApiClient,confirm:Conf
       if (item.phase==='grace') action('保留副本','cancel','停止本次自动清理，网盘上的副本将继续保留。');
       else if (item.phase!=='empty') {
         action(item.phase==='copying'?'继续整理':item.selected?'整理到原目录':'核对重复文件','organize',
-          '请确认仍连接原网盘。仅复用内容一致的文件，不覆盖已有文件。核验成功后，重复副本保留 7 天再清理。');
+          '请确认仍连接原网盘。仅复用内容一致的文件，不覆盖已有文件。核验成功后，重复副本保留 10 分钟，复核通过后清理。');
         if (item.phase==='ready' && item.selected) action('另存一组','alternate',
-          '在正式目录使用带编号的新文件名，保留原有文件。完整验证后切换播放，候选副本保留 7 天。');
+          '在正式目录使用带编号的新文件名，保留原有文件。完整验证后切换播放，候选副本保留 10 分钟后再复核清理。');
         if (item.phase==='ready' && !item.selected) action('放弃候选','discard',
-          '即使内容不同，也将于 7 天后删除该候选目录中的登记文件。请先核对原归档和网盘，输入 BV 号确认。');
+          '内容不同的候选保留 7 天，重复副本保留 10 分钟。到期复核后清理。请先核对原归档和网盘，输入 BV 号确认。');
       }
       rows.append(row);
     }
