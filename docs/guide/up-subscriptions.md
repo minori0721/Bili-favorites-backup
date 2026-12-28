@@ -2,7 +2,7 @@
 
 从导航进入 **UP 订阅**，可以持续归档指定 UP 的公开视频。订阅与收藏夹分开管理，但使用同一套下载、上传、核验和恢复队列。
 
-![当前开发版 UP 投稿选择工作区，使用隔离演示数据](/screenshots/up-subscriptions.jpg){.doc-shot}
+![UP 投稿选择工作区，使用隔离演示数据](/screenshots/up-subscriptions.jpg){.doc-shot}
 
 ## 添加订阅
 

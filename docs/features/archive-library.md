@@ -4,7 +4,7 @@
 
 ## 目录范围
 
-![当前开发版归档库：来源目录、搜索筛选与可播放视频，使用隔离演示数据](/screenshots/archive-library.jpg){.doc-shot}
+![归档库：来源目录、搜索筛选与可播放视频，使用隔离演示数据](/screenshots/archive-library.jpg){.doc-shot}
 
 左侧目录固定包含：
 

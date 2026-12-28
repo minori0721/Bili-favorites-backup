@@ -1,6 +1,6 @@
 # 选择 OpenList / AList 接入方式
 
-BFB 默认通过 WebDAV 上传和管理文件。开发版也支持 [OpenList 原生同步上传](./openlist)。新安装推荐使用内置 OpenList，已有存储服务可直接接入。
+BFB 默认通过 WebDAV 上传和管理文件。也支持 [OpenList 原生同步上传](./openlist)。新安装推荐使用内置 OpenList，已有存储服务可直接接入。
 
 | 方式 | 优点 | 需要注意 |
 | --- | --- | --- |

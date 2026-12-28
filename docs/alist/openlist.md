@@ -1,6 +1,6 @@
 # 接入 OpenList
 
-BFB 默认通过 WebDAV 接入 OpenList。开发版还可以用 OpenList 原生 API 同步上传文件。两种方式都需要 WebDAV 来检查目录和核验远端文件。
+BFB 默认通过 WebDAV 接入 OpenList。也可以用 OpenList 原生 API 同步上传文件。两种方式都需要 WebDAV 来检查目录和核验远端文件。
 
 新安装可[一键部署 OpenList](./built-in)。已有 OpenList 时，只需[部署 BFB](./existing)，原有容器、数据目录和挂载保持不变。
 
@@ -29,11 +29,11 @@ http://openlist:5244
 | 远端账号 | `bfb-webdav` | 可读写归档目录的普通用户 |
 | 远端密码 | 该用户的密码 | 不写入日志，也不会返回给浏览器播放器 |
 | 目标存储路径 | `/阿里云盘/bili-backup/videos` | 必须是 OpenList 挂载后的远端路径 |
-| 上传方式（仅开发版） | WebDAV | 可选 OpenList 原生 API（同步上传） |
+| 上传方式 | WebDAV | 可选 OpenList 原生 API（同步上传） |
 
 网页访问地址可以是 HTTP，但生产环境建议使用 HTTPS。网页地址不能包含用户名、密码、查询串或片段；反向代理基础路径可以保留。
 
-## 选择上传方式（仅开发版）
+## 选择上传方式
 
 在「设置 → 远端存储与播放 → 上传方式」中选择，点击「保存设置并生效」。升级后默认沿用 WebDAV。只切换上传方式无需迁移现有归档。
 

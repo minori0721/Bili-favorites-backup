@@ -2,26 +2,25 @@
 
 [![Release](https://img.shields.io/github/v/release/minori0721/Bili-favorites-backup?filter=v*&sort=semver&style=flat&logo=github&logoColor=white&label=Release&labelColor=47505A&color=2AA99B)](https://github.com/minori0721/Bili-favorites-backup/releases/latest) [![Docker linux/amd64](https://img.shields.io/badge/Docker-linux%2Famd64-2496ED?style=flat&logo=docker&logoColor=white&labelColor=47505A)](https://hub.docker.com/r/minori0721/bili-favorites-backup) [![Node.js 24](https://img.shields.io/badge/Node.js-24-5FA04E?style=flat&logo=nodedotjs&logoColor=white&labelColor=47505A)](https://nodejs.org/)
 
-通过 OpenList 持续备份 B 站收藏（兼容 AList），让已经保存的视频、封面和收藏记录，在源视频失效后仍可查看。
+自动备份 B 站收藏夹和 UP 主投稿到网盘。视频失效后，仍可在归档库搜索和播放已备份的内容。
 
 [快速部署](#快速部署) · [完整文档](https://minori0721.github.io/Bili-favorites-backup/) · [最新版本](https://github.com/minori0721/Bili-favorites-backup/releases/latest) · [更新记录](CHANGELOG.md)
 
-![当前开发版备份概览：侧栏导航、任务统计与 UP 订阅](docs/public/screenshots/dashboard-desktop.jpg)
+![备份概览：侧栏导航、任务统计与 UP 订阅](docs/public/screenshots/dashboard-desktop.jpg)
 
-> 界面截图更新于 2026-10-28，基于 2.7.2-dev，使用隔离演示数据；正式版界面以对应版本为准。
+> 界面截图来自 v2.8.0，使用演示数据。
 
-Bili-favorites-backup（BFB）是一个自托管的收藏夹备份工具。它定时检查收藏、下载视频、上传网盘并核验归档结果；你可以在自己的归档库中搜索和播放，不必依赖视频仍在B站可见。
-
-**留档优先保留旧版，不是持续追新。** 已有完整旧归档时，普通同步不会自动用新版覆盖。BFB只能保护已经成功保存的内容，不能找回从未备份的失效视频。
+BFB 通过 OpenList 或已有的 AList 管理网盘文件。新收藏会自动进入下载队列，上传后再核对远端文件。已有完整归档时，普通同步会保留原版。
 
 ## 能做什么
 
 | 能力 | 使用体验 |
 | --- | --- |
-| 自动归档 | 多账号、多收藏夹定时同步，默认使用 WebDAV，开发版可选 [OpenList 原生同步上传](docs/alist/openlist.md) |
+| 自动归档 | 多账号、多收藏夹定时同步，默认使用 WebDAV，可选 [OpenList 原生同步上传](docs/alist/openlist.md) |
 | UP 订阅 | 从关注、搜索或 UID 添加 UP，按全部投稿、指定起点或单独选择持续归档 |
 | 旧档保护 | 保留收藏历史与归档封面，新尝试失败不会替换已有归档 |
-| 断点与恢复 | 下载断点、上传确认和恢复任务持久保存；可自动处理的异常在后台复核，需要决定的事项集中到“待处理” |
+| 断点与恢复 | 重启后接续任务，网盘限额自动延后重试。在“待处理”中可批量复核，只补传缺失的分 P |
+| 缓存与整理 | 按分 P 释放已确认的本地缓存，整理冲突归档时复核重复副本 |
 | 归档播放 | 搜索、筛选和连续播放已验证归档；浏览归档库不请求B站或扫描网盘目录 |
 | 在线手动归档 | 浏览在线收藏、订阅合集、追番追剧、稍后再看和历史；可解析为视频的条目支持手动归档 |
 | 画质与编码 | 设置HEVC / AVC / AV1偏好；手动归档和换规格重试可探测可用组合、预计大小，并严格选择已有源 |
@@ -190,13 +189,13 @@ docker compose logs --tail=100 app
 
 `v2.7.0` 增加 UP 订阅，首次启动自动将 SQLite schema 11 升级到 12，并在 `data/backups` 保留经校验的升级前快照。JSON 状态 schema 13 与迁移包清单 schema 3 不变；旧版不能直接读取 schema 12，回滚需恢复升级前的数据备份。宝塔 / Nginx 反代部署还需显式配置 `TRUST_PROXY`，HTTPS 同时配置 `COOKIE_SECURE=true`。更新前请阅读[升级说明](https://minori0721.github.io/Bili-favorites-backup/operations/update)与[数据迁移](https://minori0721.github.io/Bili-favorites-backup/operations/migration)。
 
-**开发版升级提醒**：当前 `dev` 首次启动会将旧版 SQLite 数据库升级至 schema 13。切回 v2.7.3 前请[恢复升级前的备份](https://minori0721.github.io/Bili-favorites-backup/operations/migration#回滚旧镜像)。
+**升级到 v2.8.0 前，请先停机备份 `data` 和 `temp`。** 首次启动会将 SQLite 从 schema 12 升至 13。切回 v2.7.3 前请[恢复升级前的备份](https://minori0721.github.io/Bili-favorites-backup/operations/migration#回滚旧镜像)。
 
 ## 常见问题
 
 **多个视频上传失败，需要逐个重试吗？**
 
-开发版可在“任务 → 待处理”中按原因批量复核，确认缺失后再续传。遇到网盘每日流量超限时，可在“自动恢复”中查看下次重试时间。[查看处理步骤](https://minori0721.github.io/Bili-favorites-backup/features/recovery#上传问题怎么处理)
+可在“任务 → 待处理”中按原因批量复核，确认缺失后再续传。遇到网盘每日流量超限时，可在“自动恢复”中查看下次重试时间。[查看处理步骤](https://minori0721.github.io/Bili-favorites-backup/features/recovery#上传问题怎么处理)
 
 **为什么上传后还在等待确认？**
 
@@ -225,7 +224,7 @@ BFB通过标准 WebDAV 接入存储服务。普通归档需要目录读取、创
 | 镜像标签 | 用途 |
 | --- | --- |
 | `latest` | `main`稳定版 |
-| `v2.7.3` | 当前固定稳定版本，便于可控升级 |
+| `v2.8.0` | 当前固定稳定版本，便于可控升级 |
 | `v2.7.1` | 上一固定稳定版本 |
 | `dev` | 持续更新的开发测试版 |
 
@@ -243,7 +242,7 @@ npm run build
 
 本地修改可按范围运行 `npm run test:release`、`npm run test:core` 或 `npm run test:files -- <文件...>`；大数据专项入口为 `npm run test:slow`。`npm test` 和 CI 继续执行全部回归，具体选择见[开发与验证](docs/development/architecture.md#开发与验证)。
 
-项目固定BBDown fork与FFmpeg版本，不在构建时跟随上游master。`v2.7.3` 镜像内置 [BBDown bfb-2.0.9](https://github.com/minori0721/BBDown/releases/tag/bfb-2.0.9)，支持下载总限速、结构化媒体探测与互动视频完整可达片段清单，并改善封面处理；最终媒体信息以ffprobe为准。开发与验证方式见 [开发说明](DEV_NOTES.md)。
+项目固定BBDown fork与FFmpeg版本，不在构建时跟随上游master。`v2.8.0` 镜像内置 [BBDown bfb-2.0.9](https://github.com/minori0721/BBDown/releases/tag/bfb-2.0.9)，支持下载总限速、结构化媒体探测与互动视频完整可达片段清单，并改善封面处理；最终媒体信息以ffprobe为准。开发与验证方式见 [开发说明](DEV_NOTES.md)。
 
 ## 许可证
 

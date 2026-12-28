@@ -16,13 +16,13 @@ hero:
 features:
   - icon: ☁️
     title: 云盘持续归档
-    details: 使用BBDown下载收藏内容，并通过OpenList或AList WebDAV持续写入目标网盘。
+    details: 自动备份收藏夹和 UP 主投稿，新安装默认使用 OpenList，也兼容已有 AList。
   - icon: ♻️
     title: 中断自动恢复
-    details: SQLite持久任务、aria2断点和下载会话共同支持容器重启恢复。
+    details: 重启后接续任务，网盘限额自动延后重试。可批量复核并补传缺失分 P。
   - icon: ✅
     title: 远端最终确认
-    details: 远端文件可见且大小一致后，才确认备份完成并安全清理本地成品。
+    details: 核对网盘中的文件，按分 P 释放已确认的本地缓存。
   - icon: 🎞️
     title: 本地归档库
     details: 不访问B站即可按账号、收藏夹、状态和标题浏览SQLite中的全部归档并连续播放。

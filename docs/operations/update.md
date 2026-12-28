@@ -1,5 +1,7 @@
 # 更新镜像
 
+**从 v2.7.3 升级到 v2.8.0 前**，请先停止应用并备份 `data` 和 `temp`。首次启动会升级数据库，回退旧版需要[恢复升级前的备份](./migration#回滚旧镜像)。
+
 已有 AList 的用户请保留原 Compose 和 `./alist`，只更新 `app` 服务。新模板不会迁移旧挂载，请勿把 AList 数据目录直接挂给 OpenList。
 
 稳定版使用`latest`，测试版使用`dev`，版本标签使用`v*.*.*`。生产部署建议固定版本标签；想跟随稳定分支时再使用`latest`。
@@ -43,7 +45,7 @@ main 的普通发布会自动生成正式版本标签和 Release；只更新 Nod
 :::
 
 - 确认 `data/`、`temp/` 和内置 OpenList 的 `openlist_data` 数据卷仍在。
-- **开发版**新增任务失败记录，SQLite 升至 schema 13。保留原有 `data`、`temp` 挂载，升级前备份两个目录。从 schema 12 升级时，首次启动会在 `data/backups` 生成并校验 `bfb-before-schema-13-v12-*.sqlite` 和对应校验文件。若需切回正式版，请先阅读[回滚旧镜像](./migration#回滚旧镜像)。
+- **v2.8.0** 新增任务失败记录，SQLite 升至 schema 13。保留原有 `data`、`temp` 挂载。从 schema 12 升级时，首次启动会在 `data/backups` 生成并校验 `bfb-before-schema-13-v12-*.sqlite` 和对应校验文件。已使用 schema 13 的开发版无需重复迁移。
 - 阅读[版本与升级记录](../reference/releases)中的迁移说明。
 - `v2.7.3` 沿用 `v2.7.0` 至 `v2.7.2` 的 SQLite schema 12、配置及持久化挂载，无需清空数据或重新下载已有有效归档。下载、上传总限速默认均为 0（不限速），已有并发设置继续生效。归档排除与清理仍须由用户明确选择；回滚镜像不会撤销已执行的远端操作，升级前保留匹配的数据快照与原镜像摘要。
 - 涉及 OpenList / AList 版本变化时，先备份对应数据目录并阅读[OpenList / AList升级](../alist/upgrade)。

@@ -4,11 +4,18 @@
 
 ## 未发布（dev）
 
-- [待处理](../features/recovery#上传问题怎么处理)支持按原因分组、批量复核和续传缺失文件。网盘明确提示每日流量超限时自动延期重试。
-- SQLite 升至 schema 13，新增任务失败记录。切回旧版前请查看[升级与回滚说明](../operations/update)。
-- 新增可选的 [OpenList 原生同步上传](../alist/openlist)，默认仍使用 WebDAV。
-- 改善收藏夹同步、下载停滞检测和异常任务恢复，减少重复进度日志。
-- 正式发布后，开发版本进入下一目标版本的 `-dev` 周期，同一周期按提交区分构建。[开发预览](https://github.com/minori0721/Bili-favorites-backup/releases/tag/dev-preview)在 dev 镜像验收并发布后更新，列出对应提交、固定镜像摘要与升级提醒；正式 Latest 和稳定版更新检查保持独立。
+暂无。
+
+## v2.8.0
+
+### 收藏夹同步与分 P 恢复
+
+- 收藏夹优先检查新增内容，视频详情异常单独复查。取消收藏需连续两轮核实。
+- 新安装默认使用 OpenList，可选[原生同步上传](../alist/openlist)。已有 AList 用户保留原配置即可。
+- 遇到网盘限额、文件缺失或上传结果不明，可在[待处理](../features/recovery#上传问题怎么处理)查看原因，按组复核或续传。
+- 多分 P 视频支持复用相同内容、整理冲突归档和[按分 P 清理缓存](../operations/cache)。中断后继续核对剩余文件。
+
+**升级提醒**　从 v2.7.3 升级会将 SQLite 从 schema 12 迁移至 13。请先备份 `data` 和 `temp`，回退旧版需恢复匹配的备份。详见[更新镜像](../operations/update)和[回滚旧镜像](../operations/migration#回滚旧镜像)。
 
 ## v2.7.3
 

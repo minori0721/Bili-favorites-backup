@@ -12,7 +12,8 @@
 | 同一视频分P间隔 | 15秒 | 不小于0 |
 | 下载并发 | 1 | 1至5，建议保持1 |
 | 上传并发 | 2 | 1至10 |
-| 远端文件上传间隔 | 10秒 | 0至120秒，只限制真实PUT启动 |
+| 远端文件上传间隔 | 10秒 | 0至120秒，只限制实际上传的启动间隔 |
+| 下载总限速 / 上传总限速 | 各 0 MB/s | 0 表示不限速。两个方向可分别[在线调整](../guide/transfer-limits) |
 | 本地缓存软上限 | 10GB | 0至1024GB |
 | 在线缩略图缓存上限 | 256MB | 64MB至2GB；只限制`data/online-covers`，不清理归档封面 |
 | 任务预取上限 | 25 | 5至100 |
@@ -30,7 +31,7 @@
 | 用户名 | `admin` | OpenList/AList WebDAV账号 |
 | 密码 | 空 | 保存后不在日志输出 |
 | 目标目录 | `/bili-backup/videos` | 必须以`/`开头；已有归档时修改请使用“迁移归档路径” |
-| 上传方式（仅开发版） | WebDAV | `uploadTransport` 可选 `webdav` 或 `openlist`。使用 [OpenList 原生同步上传](../alist/openlist) 时仍需 WebDAV 权限 |
+| 上传方式 | WebDAV | `uploadTransport` 可选 `webdav` 或 `openlist`。使用 [OpenList 原生同步上传](../alist/openlist) 时仍需 WebDAV 权限 |
 | 目录布局 | 用户名/收藏夹/视频 | 也可选收藏夹/视频、仅视频 |
 | 归档播放传输方式 | 优先网盘直连 | 可改为始终由BFB代理；直连失败会自动回退代理 |
 | 远端核验并发 | 3 | 1至100 |
