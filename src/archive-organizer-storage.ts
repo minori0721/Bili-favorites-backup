@@ -4,6 +4,10 @@ import { createStorageInspection } from './remote-content-inspection.js';
 import { remoteBasename, remoteDirname } from './remote-path.js';
 import { isRecord } from './shared/api/value.js';
 
+export class MissingFileDigest extends Error {
+  constructor() { super('缺少完整指纹'); }
+}
+
 export interface ArchiveStorage {
   list(dir: string): Promise<Map<string, number | 'directory'>>;
   digest(path: string, size: number): Promise<string>;
@@ -34,7 +38,7 @@ export function archiveStorage(config: AppConfig): ArchiveStorage {
   }
   async function digest(path: string, size: number) {
     const content = await api.read(path);
-    if (!content || size !== content.size) throw new Error('缺少完整指纹');
+    if (!content || size !== content.size) throw new MissingFileDigest();
     return content.md5;
   }
   return {

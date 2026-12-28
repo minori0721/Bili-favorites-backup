@@ -1,5 +1,7 @@
-import {interruptedReviews,reviewReceipt} from '../repositories/cache-review.js';
-import {reviewCache} from './cache-review.js';
+import {remoteStorageIdentity} from '../remote-storage.js';
+import {cacheBlocker,interruptedReviews,reviewReceipt} from '../repositories/cache-review.js';
+import {recoveryHoldGuard} from '../recovery-file-protection.js';
+import {onlyCacheControls,reviewCache} from './cache-review.js';
 import {scheduleSystemTimer} from './runtime-timers.js';
 import type { createLocalCleanupStorage } from './local-cleanup-storage.js';
 import fs from 'node:fs';
@@ -10,7 +12,7 @@ import type { StateManager, LocalCleanupPlan, RemoteFileRecord } from '../state.
 import type { JobRepository } from '../repositories/jobs.js';
 import type { TransferSessionRepository } from '../repositories/transfer-sessions.js';
 import type { inspectRemoteFileSize } from '../uploader.js';
-import { cleanupUploadedSessionFiles, readDownloadSession, type DownloadCleanupAuthorization, type DownloadCleanupOptions } from '../download-session.js';
+import { DOWNLOAD_SESSION_FILE, cleanupUploadedSessionFiles, readDownloadSession, type DownloadCleanupAuthorization, type DownloadCleanupOptions } from '../download-session.js';
 import { logManager } from '../logger.js';
 import { safeErrorSummary } from '../diagnostics.js';
 import { computeLocalCleanupRetryDelayMs } from './retry-policy.js';
@@ -113,16 +115,20 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
         }
         reviewing=true;
         const current=()=>deps.canRun()&&generation===deps.generation()&&deps.reviewIdle?.()!==false;
+        const plansCurrent=()=>plans.every(plan=>cleanupGenerationIsCurrent(plan,bvid));
         const previous=reviews.get(bvid);
         reviews.set(bvid,'pending');
         try{
             const outcome=await reviewCache({state:deps.reviewState,root:deps.tempRoot,config:()=>deps.config.get(),
-                current,storage:deps.reviewStorage},bvid,plans);
+                current:()=>current()&&plansCurrent(),storage:deps.reviewStorage,
+                inspectPlan:async file=>await inspectCleanupRemoteFile(deps.config.get(),file)==='verified',
+                released:()=>deps.refreshCapacity(true)},bvid,plans);
             if(!current()){
                 if(deps.canRun()&&generation===deps.generation())queueReview(bvid);
                 return;
             }
             if(outcome==='cleaned'){reviews.delete(bvid);deps.refreshCapacity(true);return;}
+            if(!plansCurrent()){reviews.set(bvid,'protected');return;}
             reviews.set(bvid,outcome);
             if(previous!==outcome&&outcome!=='upload'&&outcome!=='busy'){
                 logManager.push({timestamp:new Date(deps.now()).toISOString(),type:'system',level:'warn',bvid,
@@ -277,8 +283,19 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
         } catch (error) {
             throw Object.assign(new Error(`Local cleanup finalization failed: ${safeErrorSummary(error)}`), { cause: error, localCleanupRetryable: true });
         }
-        if (finished) deps.refreshCapacity(true);
+        if (finished) {
+            reviews.delete(bvid);
+            deps.refreshCapacity(true);
+        }
         return finished;
+    }
+    function planGuard(bvid:string,dir:string,plans:LocalCleanupPlan[],generation:number) {
+        const unchanged = recoveryHoldGuard(dir);
+        const storage = remoteStorageIdentity(deps.config.get());
+        return () => deps.canRun() && generation===deps.generation() && unchanged() && storage===remoteStorageIdentity(deps.config.get())
+            && plans.every(plan=>cleanupGenerationIsCurrent(plan,bvid))
+            && !deps.jobs.hasActiveJobsForBvid(bvid) && !deps.transfers.hasActiveForBvid(bvid)
+            && !(deps.reviewState && cacheBlocker(deps.reviewState,bvid,dir));
     }
     async function performVerifiedLocalCleanup(bvid: string, localDir: string) {
         const generation = deps.generation();
@@ -287,11 +304,24 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
         const cleanupPlans = deps.state.getLocalCleanupPlans(bvid, localDir);
         if (cleanupPlans.length === 0 || (deps.reviewState && localDir===path.join(deps.tempRoot,bvid)
             && reviewReceipt(deps.reviewState,bvid).read())) return review(bvid,localDir,cleanupPlans,generation);
+        if (deps.reviewState) {
+            const blocked=cacheBlocker(deps.reviewState,bvid,localDir);
+            if (blocked) { reviews.set(bvid,blocked); return; }
+        }
         if (deps.jobs.hasActiveJobsForBvid(bvid) || deps.transfers.hasActiveForBvid(bvid)) throw localCleanupRetryableError();
         const directory = inspectDirectory(localDir);
         if (directory.kind === 'unsafe') return;
         if (directory.kind === 'missing') {
             finishMissingDirectory(bvid, localDir, cleanupPlans, directory.root, generation);
+            return;
+        }
+        const canDelete=planGuard(bvid,localDir,cleanupPlans,generation);
+        if (!canDelete()) { reviews.set(bvid,'protected'); return; }
+        // Legacy fast cleanup could lose power between unlinking the manifest
+        // and rmdir. An empty directory needs no remote read or media deletion.
+        if (!fs.existsSync(path.join(localDir,DOWNLOAD_SESSION_FILE)) && fs.readdirSync(localDir).length===0 && canDelete()) {
+            fs.rmdirSync(localDir);
+            finishMissingDirectory(bvid,localDir,cleanupPlans,directory.root,generation);
             return;
         }
         const replacementPlans = cleanupPlans.filter(plan => plan.reason === 'recovery_replaced');
@@ -303,8 +333,7 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
                 try {
                     await cleanupRecoveryReplacement(plan, {
                         tempRoot: deps.tempRoot,
-                        current: () => deps.canRun() && generation === deps.generation() && cleanupGenerationIsCurrent(plan, bvid)
-                            && !deps.jobs.hasActiveJobsForBvid(bvid) && !deps.transfers.hasActiveForBvid(bvid),
+                        current: canDelete,
                         proof: file => proofFiles().some(proof => proof.path === file.path && proof.size === file.size
                             && proof.filenameMetadata?.cid === file.filenameMetadata?.cid && proof.verificationStatus === 'verified'),
                         inspect: file => inspectCleanupRemoteFile(deps.config.get(), file).then(result => result === 'verified'),
@@ -334,7 +363,7 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
             return;
         }
         if (path.basename(path.resolve(localDir)) !== bvid) {
-            return performPlannedLocalCleanup(bvid, localDir, cleanupPlans);
+            return performPlannedLocalCleanup(bvid, localDir, cleanupPlans, canDelete);
         }
         const video = deps.storage.video(bvid);
         if (!video)
@@ -348,6 +377,13 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
         const manifest = readCleanupManifest(localDir);
         if (!manifest || manifest.bvid !== bvid || !["complete", "partial"].includes(manifest.status))
             return;
+        if (deps.reviewState && /^BV[A-Za-z0-9]{10}$/.test(bvid) && localDir===path.join(deps.tempRoot,bvid)
+            && manifest.status==='complete' && manifest.kind==='backup' && !manifest.history.length
+            && manifest.outputs.length>1 && video.backupStatus==='verified'
+            && cleanupPlans.every(plan=>plan.reason==='upload_verified' && !plan.verifiedCandidateId
+                && plan.files.length===manifest.outputs.length)) {
+            return review(bvid,localDir,cleanupPlans,generation);
+        }
         const normalizeRelative = (value: string) => value.replace(/\\/g, "/");
         const localFileIsValid = async (relativePath: string, expectedSize: number) => {
             const normalized = normalizeRelative(relativePath);
@@ -357,7 +393,9 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
                 return false;
             try {
                 const stat = await fs.promises.lstat(localFile);
-                return stat.isFile() && !stat.isSymbolicLink() && stat.size === expectedSize ? stat : false;
+                if (!stat.isFile()) return false;
+                if (stat.size === 0 && expectedSize > 0) return 'empty' as const;
+                return stat.size === expectedSize ? stat : false;
             }
             catch (error) {
                 if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing" as const;
@@ -398,7 +436,14 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
                 if (Number(output.size) !== Number(planned.expectedSize))
                     return;
                 const localIdentity = await localFileIsValid(relativePath, Number(planned.expectedSize));
-                if (!localIdentity) {
+                const noMedia = localIdentity === 'empty' ||
+                    (localIdentity === 'missing' && !authorizedFiles.length && onlyCacheControls(localDir));
+                if (noMedia && deps.reviewState && localDir === path.join(deps.tempRoot,bvid)
+                    && manifest.status === 'complete' && !manifest.history?.length
+                    && cleanupPlans.every(p => p.reason === 'upload_verified')) {
+                    return review(bvid,localDir,cleanupPlans,generation);
+                }
+                if (!localIdentity || localIdentity === 'empty') {
                     reviews.set(bvid,'changed');
                     return;
                 }
@@ -437,13 +482,12 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
         const cleanupOptions: DownloadCleanupOptions = {
             allowProtected: true,
             authorizedFiles,
-            canDelete: () => deps.canRun() && cleanupPlans.every((plan) => cleanupGenerationIsCurrent(plan, bvid))
-                && !deps.jobs.hasActiveJobsForBvid(bvid) && !deps.transfers.hasActiveForBvid(bvid),
+            canDelete,
             preserveManifest: manifestFiles.some((file) => !authorizedPaths.has(normalizeRelative(file.relativePath))),
         };
         await cleanupSharedUploadDir(localDir, new Set([bvid]), cleanupOptions);
     }
-    async function performPlannedLocalCleanup(bvid: string, localDir: string, cleanupPlans = deps.state.getLocalCleanupPlans(bvid, localDir)) {
+    async function performPlannedLocalCleanup(bvid: string, localDir: string, cleanupPlans:LocalCleanupPlan[], canDelete:()=>boolean) {
         const generation = deps.generation();
         if (!deps.canRun() || !localDir || cleanupPlans.length === 0)
             return;
@@ -524,8 +568,7 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
         await cleanupSharedUploadDir(localDir, new Set([bvid]), {
             allowProtected: true,
             authorizedFiles,
-            canDelete: () => deps.canRun() && cleanupPlans.every((plan) => cleanupGenerationIsCurrent(plan, bvid))
-                && !deps.jobs.hasActiveJobsForBvid(bvid) && !deps.transfers.hasActiveForBvid(bvid),
+            canDelete,
             preserveManifest: manifestFiles.some((file) => !authorizedPaths.has(file.relativePath.replace(/\\/g, "/"))),
         });
     }
@@ -776,13 +819,14 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
                 for (const [bvid, expected] of plans) if (expected.length) finishMissingDirectory(bvid, downloadDir, expected, directory.root, generation);
                 return;
             }
+            if (!options.canDelete?.()) return;
             const result = await (deps.cleanupFiles || cleanupUploadedSessionFiles)(downloadDir, {
                 ...options, canDelete: () => current() && (options.canDelete?.() ?? false),
             });
             if (!current())
                 return;
             if (result.removedDirectory) {
-                for(const bv of bvids)reviews.delete(bv);
+
                 for (const [bvid, expected] of plans) {
                     if (expected.length) finishMissingDirectory(bvid, downloadDir, expected, directory.root, generation);
                     else {
@@ -790,7 +834,12 @@ export function createLocalCleanup(deps: LocalCleanupDependencies) {
                         if (confirmation.kind === 'unsafe') continue;
                         if (!sameCleanupRoot(directory.root, confirmation.root)) throw Object.assign(new Error('Local cleanup root changed before explicit release completion'), { localCleanupRetryable: true });
                         if (confirmation.kind === 'missing' && current() && options.canDelete?.()
-                            && deps.state.getLocalCleanupPlans(bvid, downloadDir).length === 0) deps.state.markLocalUploadGroupComplete(bvid, downloadDir);
+                            && deps.state.getLocalCleanupPlans(bvid, downloadDir).length === 0) {
+                            deps.state.markLocalUploadGroupComplete(bvid, downloadDir);
+                            reviews.delete(bvid);
+                            if (deps.reviewState && downloadDir===path.join(deps.tempRoot,bvid))
+                                reviewReceipt(deps.reviewState,bvid).clear();
+                        }
                     }
                 }
                 return;

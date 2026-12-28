@@ -1,3 +1,5 @@
+import {MissingFileDigest} from '../src/archive-organizer-storage.js';
+import {protectRecoveryDirectory,RECOVERY_PROTECTION_FILE} from '../src/recovery-file-protection.js';
 import {spawnSync} from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { reviewCache } from '../src/scheduler/cache-review.js';
@@ -895,16 +897,19 @@ for(const scenario of ['unchanged','middle','newer','replaced','missing','zero',
         if(scenario==='new job')new PersistentJobStore(f.state().getDatabase()).enqueue({kind:'download',dedupeKey:'new',bvid:f.bvid});
       };
       const result=await f.review();
-      if(scenario==='unchanged'){
+      if(['unchanged','missing','zero'].includes(scenario)){
         assert.equal(result,'cleaned');
-        assert.equal(f.mock.reads,6);
+        assert.equal(f.mock.reads,scenario==='unchanged'?6:4);
         assert.equal(fs.existsSync(f.dir),false);
         assert.equal(f.state().getVideoForLocalCleanup(f.bvid)?.backupStatus,'verified');
       }else{
         assert.notEqual(result,'cleaned');
-        assert.ok(fs.existsSync(f.target(0))&&fs.existsSync(f.target(1)));
-        if(scenario!=='missing')assert.ok(fs.existsSync(last));
-        if(scenario==='middle'){assert.equal(result,'changed');assert.equal(f.mock.reads,3);}
+        const independent=['middle','newer','remote missing','remote changed','late edit','hard link'].includes(scenario);
+        assert.equal(fs.existsSync(f.target(0)),!independent);
+        assert.equal(fs.existsSync(f.target(1)),!independent);
+        assert.ok(fs.existsSync(last));
+        assert.ok(fs.existsSync(path.join(f.dir,'.bfb-download.json')));
+        if(scenario==='middle'){assert.equal(result,'changed');assert.equal(f.mock.reads,5);}
       }
     }finally{await f.close();}
   });
@@ -929,9 +934,13 @@ for(const when of [1,2,3])test('orphan recovery after interruption at unlink '+w
     assert.equal(fs.existsSync(f.dir),false);
   }finally{await f.close();}
 });
-for(const stage of ['media','manifest','directory'])test('process death during cache release: '+stage,async()=>{
+for(const stage of ['media','manifest','directory','placeholder','marker'])test('process death during cache release: '+stage,async()=>{
   const f=await orphanFixture();
   try{
+    if(stage==='placeholder'||stage==='marker'){
+      f.files.forEach((_,i)=>fs.truncateSync(f.target(i)));
+      protectRecoveryDirectory(f.dir);
+    }
     f.state().close();
     const child=spawnSync(process.execPath,['--import','tsx','--input-type=module','-e',`
       import fs from 'node:fs';
@@ -942,7 +951,7 @@ for(const stage of ['media','manifest','directory'])test('process death during c
       const state=new StateManager(options);
       const exit=()=>{fs.writeSync(1,'interrupted');process.kill(process.pid,'SIGKILL');};
       const unlink=fs.unlinkSync, rmdir=fs.rmdirSync;
-      fs.unlinkSync=p=>{unlink(p);if(p.endsWith(stage==='media'?'P1.mp4':stage==='manifest'?'.bfb-download.json':'never'))exit();};
+      fs.unlinkSync=p=>{unlink(p);if(p.endsWith(stage==='marker'?'.bfb-recovery-protected':stage==='media'||stage==='placeholder'?'P1.mp4':stage==='manifest'?'.bfb-download.json':'never'))exit();};
       fs.rmdirSync=p=>{rmdir(p);if(stage==='directory')exit();};
       await reviewCache({state,root,current:()=>true,config:()=>testConfig({alistDest:'/archive'}),
         storage:()=>({list:async()=>new Map(files.map(f=>[f.name,f.size])),digest:async()=>digest})},bvid);
@@ -986,7 +995,7 @@ test('scheduled review retries offline storage, cancels on stop, and reports ret
   }finally{await f.close();}
 });
 
-for(const mode of ['old-plan','old-plan-edit','no-plan','offline','busy','protected','wrong-session','untracked','failed-job','awaiting-upload']){
+for(const mode of ['old-plan-zero','old-plan-controls','old-plan-new-generation','old-plan','old-plan-edit','no-plan','offline','busy','protected','wrong-session','untracked','failed-job','awaiting-upload']){
   test('cleanup dispatch protects the group: '+mode,async()=>{
     const f=await orphanFixture(3,mode.startsWith('old-plan'));
     const state=f.state();
@@ -998,6 +1007,17 @@ for(const mode of ['old-plan','old-plan-edit','no-plan','offline','busy','protec
       generation:()=>0,now:Date.now,canRun:()=>true,safeCandidate:()=>false,
       inspectRemote:async()=>({status:'verified',remoteSize:f.files[0].size}),refreshCapacity(){}});
     try{
+      if(mode==='old-plan-zero'||mode==='old-plan-controls'){
+        f.files.forEach((_,i)=>mode==='old-plan-zero'?fs.truncateSync(f.target(i)):fs.unlinkSync(f.target(i)));
+        protectRecoveryDirectory(f.dir);
+      }
+      if(mode==='old-plan-new-generation'){
+        f.files.forEach((_,i)=>fs.truncateSync(f.target(i)));
+        f.io.list=async()=>{
+          state.getDatabase().db.prepare('UPDATE transfer_sessions SET generation=generation+1 WHERE bvid=?').run(f.bvid);
+          return f.listing;
+        };
+      }
       if(mode==='old-plan') {
         // Alter only the recorded ctime, even on systems with coarse file times.
         const db=state.getDatabase().db;
@@ -1011,16 +1031,20 @@ for(const mode of ['old-plan','old-plan-edit','no-plan','offline','busy','protec
       if(mode==='untracked')state.getDatabase().db.prepare("DELETE FROM transfer_sessions WHERE bvid=?").run(f.bvid);
       if(mode==='offline')f.mock.onRead=()=>{throw Error('timeout');};
       if(mode==='failed-job'||mode==='awaiting-upload'){
-        const j=jobs.enqueue({kind:'upload',dedupeKey:'new-job',bvid:f.bvid});
+        const j=jobs.enqueue({kind:'upload',dedupeKey:'new-job',bvid:f.bvid,payload:{localDir:f.dir}});
         if(mode==='failed-job')state.getDatabase().db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(j.id);
       }
       await service.request(f.bvid,f.dir);
-      if(mode==='old-plan'||mode==='no-plan'){
-        assert.equal(f.mock.reads,6);
+      if(['old-plan','no-plan','old-plan-zero','old-plan-controls'].includes(mode)){
+        assert.equal(f.mock.reads,mode==='old-plan'?2:mode==='no-plan'?6:0);
         assert.ok(!fs.existsSync(f.dir));
         assert.equal(state.getLocalCleanupPlans(f.bvid).length,0);
+      }else if(mode==='old-plan-edit'){
+        assert.deepEqual(f.files.map((_,i)=>fs.existsSync(f.target(i))),[true,false,false]);
+        assert.equal(service.summary().changed,1);
       }else{
         assert.ok(f.files.every((_,i)=>fs.existsSync(f.target(i))));
+        if(mode==='old-plan-new-generation')assert.equal(service.summary().protected,1);
         if(mode==='awaiting-upload')assert.equal(service.summary().upload,1);
         if(mode==='busy'){
           assert.equal(f.mock.reads,0);
@@ -1032,3 +1056,174 @@ for(const mode of ['old-plan','old-plan-edit','no-plan','offline','busy','protec
     }finally{service.stop();await f.close();}
   });
 }
+
+for(const scenario of ['protected zero','controls only','no marker','missing page','wrong size','offline',
+  'mixed','foreign file','manual hold','hardlink','late write','new task','changed marker','retained','stopped']){
+  test('empty cache review: '+scenario,async()=>{
+    const f=await orphanFixture(scenario==='protected zero'?1:3);
+    try{
+      const marker=path.join(f.dir,RECOVERY_PROTECTION_FILE);
+      if(scenario!=='no marker')protectRecoveryDirectory(f.dir);
+      f.files.forEach((_,i)=>{
+        if(scenario==='controls only')fs.unlinkSync(f.target(i));
+        else if(scenario!=='mixed'||i!==1)fs.truncateSync(f.target(i));
+      });
+      if(scenario==='controls only')writeManifest(f.dir,f.bvid,f.files.map(x=>({relativePath:x.name,size:x.size})));
+      if(scenario==='foreign file')fs.writeFileSync(path.join(f.dir,'personal.txt'),'mine');
+      if(scenario==='retained')fs.writeFileSync(path.join(f.dir,'.bfb-retained.json'),'{}');
+      if(scenario==='manual hold')fs.writeFileSync(marker,'hold');
+      if(scenario==='hardlink')fs.linkSync(f.target(0),path.join(f.tmp,'linked'));
+      if(scenario==='missing page')f.listing.delete('P1.mp4');
+      if(scenario==='wrong size')f.listing.set('P1.mp4',1);
+      let requests=0;
+      f.io.list=async()=>{
+        requests++;
+        if(scenario==='offline')throw Error('timeout');
+        if(scenario==='late write')fs.writeFileSync(f.target(0),'real content');
+        if(scenario==='changed marker')fs.writeFileSync(marker,'manual');
+        if(scenario==='stopped')f.mock.running=false;
+        if(scenario==='new task')new PersistentJobStore(f.state().getDatabase()).enqueue({kind:'download',dedupeKey:'new',bvid:f.bvid});
+        return f.listing;
+      };
+      f.restart();
+      const result=await f.review();
+      assert.equal(f.mock.reads,scenario==='mixed'?2:0);
+      if(['protected zero','controls only','no marker','mixed'].includes(scenario)){
+        assert.equal(result,'cleaned');
+        assert.equal(requests,scenario==='mixed'?2:1);
+        assert.equal(fs.existsSync(f.dir),false);
+        assert.equal(f.state().getVideoForLocalCleanup(f.bvid)?.backupStatus,'verified');
+      }else{
+        assert.notEqual(result,'cleaned');
+        const remaining=f.files.map((_,i)=>fs.existsSync(f.target(i)));
+        if(scenario==='wrong size'||scenario==='missing page')assert.deepEqual(remaining,[false,true,false]);
+        else if(scenario==='hardlink')assert.deepEqual(remaining,[true,false,false]);
+        else assert.deepEqual(remaining,[true,true,true]);
+        assert.ok(fs.existsSync(marker));
+        if(scenario==='late write')assert.equal(fs.readFileSync(f.target(0),'utf8'),'real content');
+      }
+    }finally{await f.close();}
+  });
+}
+
+test('interrupted placeholder cleanup never removes a refilled file on restart',async t=>{
+  const f=await orphanFixture();
+  try{
+    f.files.forEach((_,i)=>fs.truncateSync(f.target(i)));
+    protectRecoveryDirectory(f.dir);
+    const unlink=fs.unlinkSync;
+    const hook=t.mock.method(fs,'unlinkSync',(name:fs.PathLike)=>{
+      unlink(name);
+      throw Error('power loss');
+    });
+    await assert.rejects(f.review(),/power loss/);
+    hook.mock.restore();
+    fs.writeFileSync(f.target(1),'replacement');
+    f.restart();
+    assert.equal(await f.review(),'protected');
+    assert.equal(fs.readFileSync(f.target(1),'utf8'),'replacement');
+    assert.ok(fs.existsSync(f.target(2)));
+  }finally{await f.close();}
+});
+
+for(const mode of ['single plan','multi plan','sweep'])for(const scenario of ['late hold','failed source','abandoned','history','shared','storage change','new marker','different active directory']){
+  test('cleanup admission '+mode+' / '+scenario,async()=>{
+    const count=mode==='single plan'?1:3;
+    const f=await orphanFixture(count,mode!=='sweep');
+    const state=f.state(),jobs=new PersistentJobStore(state.getDatabase());
+    let calls=0;
+    function during(){
+      if(++calls!==count)return;
+      if(scenario==='late hold')protectRecoveryDirectory(f.dir);
+      if(scenario==='storage change')f.cfg.alistDest='/moved';
+      if(scenario==='new marker')fs.writeFileSync(path.join(f.dir,RECOVERY_PROTECTION_FILE),'changed');
+    }
+    f.mock.onRead=during;
+    const service=createLocalCleanup({state,reviewState:state,reviewStorage:()=>f.io,
+      tempRoot:f.root,storage:createLocalCleanupStorage(state),jobs,transfers:new TransferSessionStore(state.getDatabase()),
+      config:{get:()=>f.cfg},generation:()=>0,now:Date.now,canRun:()=>true,safeCandidate:()=>false,
+      inspectRemote:async()=>{during();return {status:'verified',remoteSize:f.files[0].size};},refreshCapacity(){}});
+    try{
+      if(scenario==='new marker')protectRecoveryDirectory(f.dir);
+      if(['failed source','abandoned','history','shared','different active directory'].includes(scenario)){
+        const job=jobs.enqueue({kind:'upload',dedupeKey:'extra',bvid:scenario==='shared'?'BV17x411w7KD':f.bvid,
+          payload:{localDir:scenario==='history'||scenario==='different active directory'?path.join(f.root,'old'):f.dir,
+            userDisposition:scenario==='abandoned'?'abandoned':undefined}});
+        if(scenario!=='different active directory')state.getDatabase().db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(job.id);
+      }
+      await service.request(f.bvid,f.dir);
+      const keep=!['abandoned','history'].includes(scenario);
+      assert.deepEqual(f.files.map((_,i)=>fs.existsSync(f.target(i))),Array(count).fill(keep));
+      assert.equal(fs.existsSync(f.dir),keep);
+    }finally{service.stop();await f.close();}
+  });
+}
+
+test('16 pages: partial release survives restart, a changed page and temporary remote loss',async()=>{
+  const f=await orphanFixture(16);
+  try{
+    f.modify(12);
+    f.listing.delete('P13.mp4');
+    fs.truncateSync(f.target(14));
+    protectRecoveryDirectory(f.dir);
+    assert.equal(await f.review(),'changed');
+    const remaining=()=>f.files.map((_,i)=>i).filter(i=>fs.existsSync(f.target(i)));
+    assert.deepEqual(remaining(),[12,13]);
+    assert.ok(fs.existsSync(path.join(f.dir,RECOVERY_PROTECTION_FILE)));
+    f.restart();
+    f.listing.set('P13.mp4',f.files[13].size);
+    assert.equal(await f.review(),'changed');
+    assert.deepEqual(remaining(),[12]);
+    assert.equal(fs.readFileSync(f.target(12)).toString('ascii',1500000,1500007),'changed');
+    fs.writeFileSync(f.target(12),Buffer.alloc(f.files[12].size,42));
+    const ts=Date.parse('2026-08-17T00:00:00Z')/1000;
+    fs.utimesSync(f.target(12),ts,ts);
+    f.restart();
+    assert.equal(await f.review(),'cleaned');
+    assert.equal(fs.existsSync(f.dir),false);
+    assert.equal(f.state().getDatabase().getMeta('cache-review:'+f.bvid),null);
+  }finally{await f.close();}
+});
+
+for(const planned of [false,true])test('cache review resumes a rejected database commit, plan='+planned,async()=>{
+  const f=await orphanFixture(3,planned);
+  try{
+    f.state().getDatabase().db.exec("CREATE TRIGGER fail_final BEFORE UPDATE OF local_dir ON videos WHEN NEW.local_dir IS NULL BEGIN SELECT RAISE(ABORT,'injected final failure'); END");
+    await assert.rejects(f.review(),/injected final failure/);
+    assert.ok(!fs.existsSync(f.dir));
+    f.restart();
+    assert.ok(f.state().getDatabase().getMeta('cache-review:'+f.bvid)?.startsWith('empty:'));
+    f.state().getDatabase().db.exec('DROP TRIGGER fail_final');
+    f.io.list=async()=>{throw Error('must not contact storage')};
+    assert.equal(await f.review(),'cleaned');
+    assert.equal(f.state().getLocalCleanupPlans(f.bvid).length,0);
+    assert.equal(f.state().getVideoForLocalCleanup(f.bvid)?.localDir,undefined);
+    assert.equal(f.state().getDatabase().getMeta('cache-review:'+f.bvid),null);
+  }finally{await f.close();}
+});
+
+test('legacy planned cleanup settles an empty directory after manifest removal',async()=>{
+  const f=await missingCleanupFixture('empty-after-crash');
+  const cleanup=f.cleanup();
+  try{
+    fs.mkdirSync(f.localDir,{recursive:true});
+    await cleanup.request(f.bvid,f.localDir);
+    assert.equal(fs.existsSync(f.localDir),false);
+    assert.equal(f.remoteCalls,0);
+    assert.equal(f.state.getLocalCleanupPlans(f.bvid).length,0);
+    assert.equal(f.state.getVideoForLocalCleanup(f.bvid)?.localDir,undefined);
+  }finally{cleanup.stop();await f.close();}
+});
+
+for(const round of [1,2])test('one missing remote digest retains only that page, round '+round,async()=>{
+  const f=await orphanFixture();
+  try{
+    f.mock.onRead=n=>{if(n===round*3-1)throw new MissingFileDigest();};
+    assert.equal(await f.review(),'remote');
+    assert.deepEqual(f.files.map((_,i)=>fs.existsSync(f.target(i))),[false,true,false]);
+    f.restart();
+    f.mock.onRead=()=>{};
+    assert.equal(await f.review(),'cleaned');
+    assert.equal(fs.existsSync(f.dir),false);
+  }finally{await f.close();}
+});

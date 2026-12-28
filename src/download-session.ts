@@ -1681,7 +1681,7 @@ export async function cleanupUploadedSessionFiles(downloadDir: string, options: 
   // An asynchronous file inspection may have yielded to a new download. Never
   // reconcile an old snapshot over its manifest, even when some files were removed.
   const latestSession = readDownloadSession(downloadDir);
-  if (latestSession.kind !== "valid" || JSON.stringify(latestSession.manifest) !== JSON.stringify(manifest)) {
+  if ((options.canDelete && !options.canDelete()) || latestSession.kind !== "valid" || JSON.stringify(latestSession.manifest) !== JSON.stringify(manifest)) {
     return { removedFiles, removedRelativePaths: [...removedPaths], removedDirectories: 0,
       removedBytes, removedDirectory: false, retainedBytes: directorySizeSync(downloadDir) };
   }

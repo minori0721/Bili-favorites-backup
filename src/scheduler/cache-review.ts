@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import type {StateManager,LocalCleanupPlan} from '../state.js';
+import type {StateManager,LocalCleanupPlan,RemoteFileRecord} from '../state.js';
 import type {AppConfig} from '../config.js';
 import {cacheOwner,reviewReceipt} from '../repositories/cache-review.js';
-import {archiveStorage,type ArchiveStorage} from '../archive-organizer-storage.js';
+import {archiveStorage,MissingFileDigest,type ArchiveStorage} from '../archive-organizer-storage.js';
 import {remoteStorageIdentity} from '../remote-storage.js';
 import {isRemotePathWithin,joinRemotePath,remoteBasename} from '../remote-path.js';
+import {RECOVERY_PROTECTION_FILE,isProgramRecoveryMarker} from '../recovery-file-protection.js';
 import {fileDigest} from '../upload-reuse.js';
 import {syncDirectory} from '../durability.js';
 import {DOWNLOAD_SESSION_FILE,readDownloadSession,sampleMediaHash} from '../download-session.js';
@@ -18,17 +19,42 @@ interface Review {
   root:string;
   config():AppConfig;
   current():boolean;
+  inspectPlan?(file:RemoteFileRecord):Promise<boolean>;
+  released?():void;
   storage?(config:AppConfig):Pick<ArchiveStorage,'list'|'digest'>;
 }
 const hash=(data:unknown)=>createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const stat=(p:string)=>fs.lstatSync(p,{bigint:true,throwIfNoEntry:false});
+export function onlyCacheControls(dir:string){
+  return fs.readdirSync(dir).every(name=>name===DOWNLOAD_SESSION_FILE||name===RECOVERY_PROTECTION_FILE);
+}
+
 function equal(a:fs.BigIntStats,b:fs.BigIntStats|undefined){
   return !!b && a.dev===b.dev && a.ino===b.ino && a.mode===b.mode && a.size===b.size
     && a.mtimeNs===b.mtimeNs && a.ctimeNs===b.ctimeNs;
 }
 
-// A receipt is only evidence of an interrupted, fully verified group. It never
-// authorizes unlink by itself. Every surviving file must pass the checks again.
+// Receipts explain missing pages after a partial release or crash. They never
+// authorize deletion: each surviving file needs a fresh decision.
+type PageResult='changed'|'remote'|'verified';
+type Proof='size'|'plan'|'digest';
+function pageProof(before:fs.BigIntStats|undefined,output:{size:number;verifiedAt:string;relativePath:string},
+  plans:LocalCleanupPlan[],fast:boolean):Proof|'changed' {
+  if(!before)return 'size';
+  if(!before.isFile()||before.nlink!==1n)return 'changed';
+  if(before.size===0n)return 'size';
+  if(before.size!==BigInt(output.size))return 'changed';
+  const mtime=Number(before.mtimeNs)/1e6;
+  let unchanged=fast&&plans.length>0;
+  for(const plan of plans){
+    const old=plan.files.find(f=>f.relativePath===output.relativePath)!.expectedIdentity;
+    if(Number(before.dev)!==old.dev||Number(before.ino)!==old.ino||Math.abs(mtime-old.mtimeMs)>0.001)return 'changed';
+    if(Math.abs(Number(before.ctimeNs)/1e6-old.ctimeMs)>0.001)unchanged=false;
+  }
+  if(unchanged)return 'plan';
+  const verified=Date.parse(output.verifiedAt);
+  return Number.isFinite(verified)&&mtime<=verified+1?'digest':'changed';
+}
 export async function reviewCache(deps:Review,bvid:string,plans:LocalCleanupPlan[]=[]):Promise<Outcome>{
   const {state,root}=deps;
   if(!/^BV[A-Za-z0-9]{10}$/.test(bvid)||!deps.current()) return 'protected';
@@ -77,8 +103,14 @@ export async function reviewCache(deps:Review,bvid:string,plans:LocalCleanupPlan
   if(names.size!==m.outputs.length||new Set(m.outputs.map(f=>f.pageIndex)).size!==names.size
     ||m.outputs.some(f=>!m.pages.some(p=>p.index===f.pageIndex&&p.cid===f.cid)
       ||!f.relativePath||/[/\\:\x00-\x1f]/.test(f.relativePath)||f.relativePath.startsWith('.')
-      ||!Number.isSafeInteger(f.size)||f.size<=0||!/^[a-f0-9]{64}$/i.test(f.quickHash)))return 'protected';
-  const onlyKnown=()=>fs.readdirSync(dir).every(n=>n===DOWNLOAD_SESSION_FILE||names.has(n));
+      ||!Number.isSafeInteger(f.size)||f.size<=0))return 'protected';
+  const local=m.outputs.map(o=>({output:o,target:path.join(dir,o.relativePath),before:stat(path.join(dir,o.relativePath))}));
+  const marker=path.join(dir,RECOVERY_PROTECTION_FILE);
+  const hold=stat(marker);
+  const finishing=previous===completion+folderId&&local.every(f=>!f.before)&&!hold;
+  if(hold&&!isProgramRecoveryMarker(marker,hold))return 'protected';
+  const onlyKnown=()=>fs.readdirSync(dir).every(n=>n===DOWNLOAD_SESSION_FILE||names.has(n)
+    ||(hold&&n===RECOVERY_PROTECTION_FILE));
   if(!onlyKnown())return 'protected';
   const cfg=deps.config(),storage=remoteStorageIdentity(cfg);
   function snapshot(){
@@ -105,17 +137,23 @@ export async function reviewCache(deps:Review,bvid:string,plans:LocalCleanupPlan
   if(plans.some(p=>p.reason!=='upload_verified'||p.manifestSessionId!==m.sessionId
     ||p.files.length!==names.size||!files.every(f=>p.files.some(x=>x.relativePath===f.localRelativePath
       &&x.expectedSize===f.size&&x.remotePaths.includes(f.path)))))return 'protected';
-  const local=m.outputs.map(o=>({output:o,target:path.join(dir,o.relativePath),before:stat(path.join(dir,o.relativePath))}));
-  for(const {output:o,before:s} of local){
-    if(!s){if(!previous)return 'protected';continue;}
-    const verified=Date.parse(o.verifiedAt);
-    if(!s.isFile()||s.nlink!==1n||s.size!==BigInt(o.size)||!Number.isFinite(verified)
-      ||Number(s.mtimeNs)/1e6>verified+1)return 'changed';
-    for(const plan of plans){
-      const old=plan.files.find(f=>f.relativePath===o.relativePath)!.expectedIdentity;
-      if(Number(s.dev)!==old.dev||Number(s.ino)!==old.ino||Math.abs(Number(s.mtimeNs)/1e6-old.mtimeMs)>0.001)return 'changed';
-    }
-  }
+  const prefix='pages:'+hash([stamp,storage,m,folderId])+':';
+  const saved=previous?.startsWith(prefix)?previous.slice(prefix.length).split(','):undefined;
+  // A receipt from a different session cannot authorize this directory.
+  // Only the old whole-group hash format needs backward compatibility.
+  const legacy=previous&&!saved&&!finishing;
+  if(legacy&&!/^(placeholders:)?[a-f0-9]{64}$/.test(previous))return 'changed';
+  if(saved&&(saved.length!==local.length||saved.some(x=>!/^(-|size|plan|[a-f0-9]{32})$/.test(x))))return 'protected';
+  const modes=local.map(({before,output},i)=>{
+    const mode=pageProof(before,output,plans,!!deps.inspectPlan&&!hold&&!legacy);
+    const prior=saved?.[i];
+    if(prior&&prior!=='-'&&prior!=='size'&&before?.size===0n)return 'changed';
+    if(!before&&prior&&prior.length===32)return 'digest';
+    if(legacy&&!previous.startsWith('placeholders:')&&!before)return 'digest';
+    return mode;
+  });
+  // A previously empty file gaining data is a new writer, not a stale placeholder.
+  if(saved?.some((proof,i)=>proof==='size'&&local[i].before?.size))return 'protected';
   const current=()=>{
     if(!deps.current()||storage!==remoteStorageIdentity(deps.config())||cacheOwner(state,bvid,dir)!=='ready'
       ||snapshot()!==stamp)return false;
@@ -124,45 +162,84 @@ export async function reviewCache(deps:Review,bvid:string,plans:LocalCleanupPlan
     return inspection.kind==='present'&&sameCleanupRoot(directory.root,inspection.root)
       &&now?.dev===folder.dev&&now.ino===folder.ino&&equal(manifestStat,stat(meta))&&onlyKnown();
   }
-  const io=(deps.storage||archiveStorage)(cfg);
-  async function proofs(){
+  const io=modes.some(mode=>mode==='size'||mode==='digest')?(deps.storage||archiveStorage)(cfg):undefined;
+  const results:PageResult[]=modes.map(mode=>mode==='changed'?'changed':'remote');
+  const proofs=files.map(()=>'-');
+  const strong=modes.includes('digest');
+  async function inspectPages(second:boolean){
+    if(!io)return;
     const listing=await io.list(parent);
-    const values:string[]=[];
-    for(const file of files){
-      if(!deps.current()||listing.get(file.name)!==file.size)return;
-      const digest=await io.digest(file.path,file.size!);
-      if(!/^[a-f0-9]{32}$/.test(digest))return;
-      values.push(digest);
+    for(const [i,file] of files.entries()){
+      if(!deps.current())return;
+      const mode=modes[i];
+      if(mode==='changed'||mode==='plan'||(second&&results[i]!=='verified'))continue;
+      if(listing.get(file.name)!==file.size){results[i]='remote';continue;}
+      if(mode==='size'){proofs[i]='size';results[i]='verified';continue;}
+      let digest:string;
+      try { digest=await io.digest(file.path,file.size!); }
+      catch(error){
+        if(!(error instanceof MissingFileDigest))throw error;
+        results[i]='remote';
+        continue;
+      }
+      if(!/^[a-f0-9]{32}$/.test(digest)||(second&&proofs[i]!==digest)
+        ||(saved?.[i]?.length===32&&saved[i]!==digest)){results[i]='remote';continue;}
+      proofs[i]=digest;
+      results[i]='verified';
     }
-    return values;
   }
-  let first;
-  try{first=await proofs();}catch{return 'remote';}
-  if(!first)return 'remote';
-  const receipt=hash([stamp,storage,m,first,folderId]);
-  if(previous&&previous!==receipt&&!(previous===completion+folderId&&local.every(f=>!f.before)))return 'changed';
+  try{
+    if(strong||modes.includes('size'))await inspectPages(false);
+    for(const [i,mode] of modes.entries()){
+      if(mode!=='plan')continue;
+      if(!deps.current())return 'busy';
+      if(await deps.inspectPlan!(files[i])){proofs[i]='plan';results[i]='verified';}
+    }
+  }catch{return 'remote';}
+  if(legacy){
+    const oldEmpty=previous.startsWith('placeholders:');
+    const expected=(oldEmpty?'placeholders:':'')+hash([stamp,storage,m,oldEmpty?[]:proofs,folderId]);
+    if(previous!==expected||oldEmpty&&modes.some(mode=>mode!=='size'))return 'changed';
+  }
   for(const [i,{before,target,output}] of local.entries()){
-    if(!before)continue;
+    if(!before||modes[i]!=='digest'||results[i]!=='verified')continue;
     if(!current())return 'busy';
     const handle=await fs.promises.open(target,'r');
     try{
       if(!equal(before,await handle.stat({bigint:true}))
         ||await sampleMediaHash(handle,output.size)!==output.quickHash
-        ||await fileDigest(handle,output.size,deps.current)!==first[i]
-        ||!equal(before,await handle.stat({bigint:true})))return 'changed';
+        ||await fileDigest(handle,output.size,deps.current)!==proofs[i]
+        ||!equal(before,await handle.stat({bigint:true})))results[i]='changed';
     }finally{await handle.close();}
   }
   if(!current())return 'busy';
-  try{if(JSON.stringify(await proofs())!==JSON.stringify(first))return 'remote';}catch{return 'remote';}
+  if(modes.some((mode,i)=>mode==='digest'&&results[i]==='verified')){
+    try{await inspectPages(true);}catch{return 'remote';}
+  }
   if(!current()||!equal(folder,stat(dir)))return 'busy';
-  if(local.some(({before,target})=>before?!equal(before,stat(target)):!!stat(target)))return 'changed';
+  if(hold&&!equal(hold,stat(marker)))return 'protected';
+  for(const [i,{before,target}] of local.entries()){
+    if(before?!equal(before,stat(target)):!!stat(target)){
+      if(!before||before.size===0n)return 'changed';
+      results[i]='changed';
+    }
+  }
+  // Keep the original manifest and plan until every page is settled. This
+  // preserves the mapping for the remaining pages across a process restart.
+  const pending=results.includes('changed')?'changed':results.includes('remote')?'remote':undefined;
+  const release=local.filter(({before},i)=>before&&results[i]==='verified');
+  if(!release.length&&pending)return pending;
+  const receipt=prefix+proofs.map((proof,i)=>results[i]==='verified'?proof:(saved?.[i]??'-')).join(',');
   journal.save(receipt);
-  // No await between final identity checks and unlink. Keep the original
-  // manifest intact until the entire group is gone, including on power loss.
-  for(const {before,target} of local){
-    if(!before)continue;
-    if(!current()||journal.read()!==receipt||!equal(before,stat(target)))return 'changed';
+  for(const {before,target} of release){
+    if(!current()||journal.read()!==receipt||!equal(before!,stat(target))
+      ||(hold&&!equal(hold,stat(marker))))return 'changed';
     fs.unlinkSync(target);
+  }
+  if(pending){syncDirectory(dir);deps.released?.();return pending;}
+  if(hold){
+    if(!current()||!equal(hold,stat(marker))||fs.readdirSync(dir).length!==2)return 'changed';
+    fs.unlinkSync(marker);
   }
   syncDirectory(dir);
   if(!current()||fs.readdirSync(dir).length!==1)return 'protected';
