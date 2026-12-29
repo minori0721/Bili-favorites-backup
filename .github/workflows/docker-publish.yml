@@ -250,9 +250,33 @@ jobs:
             console.log("Image revision, startup, SQLite initialization and authentication smoke check passed");
           '
 
+      # Restore only the binary. The installer verifies it even on a cache hit.
+      - name: Restore Docker Scout binary
+        id: scout-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/bfb-scout
+          key: scout-linux-amd64-${{ hashFiles('scripts/ci-scout.mjs') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            scout-linux-amd64-${{ hashFiles('scripts/ci-scout.mjs') }}-
+
+      - name: Verify or download Docker Scout
+        id: scout
+        timeout-minutes: 9
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-scout.mjs
+
+      - name: Save verified Docker Scout binary
+        if: steps.scout.outputs.source == 'download' && steps.scout-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/bfb-scout
+          key: ${{ steps.scout-cache.outputs.cache-primary-key }}
+
       - name: Record all candidate image vulnerabilities
         timeout-minutes: 10
-        uses: docker/scout-action@v1
+        uses: docker/scout-action@4bbf17a9da65a7b5497361bb407e88cc9548f69c # v1.28.0
         with:
           command: cves
           image: registry://docker.io/${{ env.IMAGE_NAME }}@${{ steps.image.outputs.digest }}
@@ -265,7 +289,7 @@ jobs:
 
       - name: Reject fixable critical and high image vulnerabilities
         timeout-minutes: 10
-        uses: docker/scout-action@v1
+        uses: docker/scout-action@4bbf17a9da65a7b5497361bb407e88cc9548f69c # v1.28.0
         with:
           command: cves
           image: registry://docker.io/${{ env.IMAGE_NAME }}@${{ steps.image.outputs.digest }}

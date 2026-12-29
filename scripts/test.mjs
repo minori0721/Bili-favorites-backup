@@ -18,6 +18,7 @@ const scopeFiles = {
     'tests/image-security-inventory.test.ts',
     'tests/ci-media-tools.test.ts',
     'tests/ci-sqlite-cache.test.ts',
+    'tests/ci-scout.test.ts',
     'tests/update-check.test.ts',
     'tests/update-channels.test.ts',
   ],

@@ -1,5 +1,13 @@
 # 镜像安全核验与告警处置
 
+## 扫描工具的下载与升级
+
+镜像验收使用固定版本的 Docker Scout。工作流先校验缓存中的 Linux x64 程序。缓存缺失或校验失败时，使用作业自带的只读 GitHub Token 从官方 Release 下载，遇到临时网络错误或 HTTP 403、408、429、5xx 时，依次等待 15、30、60 秒重试。缓存仅保存通过 SHA256 校验的程序，扫描结果不复用。
+
+升级 Scout 时，同步修改 `.github/workflows/docker-publish.yml` 两个扫描步骤的提交 SHA，以及 `scripts/ci-scout.mjs` 中的版本说明、提交 SHA、官方资产 ID 和 SHA256。确认新版本仍从 Action 的 `dist/docker-scout-action_linux_amd64` 加载程序，并运行 `npm run test:release`。脚本变更会自动切换缓存键。
+
+下载失败、校验不通过或插件目录不匹配时停止发布。完整扫描和可修复高危、严重漏洞检查仍分别执行。
+
 ## 范围与结果口径
 
 2026-10-28 从 Docker Hub/Scout 完整读取 `a95b7b5` 的 68 条告警，23 组源码包，共 13 高危、4 中危、51 低危，无严重告警。
